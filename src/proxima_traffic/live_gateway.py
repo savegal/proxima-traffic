@@ -227,10 +227,13 @@ class TelethonGateway:
         media_kinds: frozenset[str] = frozenset(),
     ) -> TargetReadiness:
         """Inspect membership, write access and timing without joining or sending."""
+        from telethon import types  # noqa: PLC0415
+
         if account.id is None or target.id is None:
             raise PermanentGatewayError("live context is missing persisted identifiers")
         checked_at = utc_now()
         telegram_title: str | None = None
+        telegram_chat_type: str | None = None
         async with self._account_operation(account.id):
             try:
                 client = await self._ensure_client(account.id)
@@ -241,6 +244,10 @@ class TelethonGateway:
                 )
                 candidate_title = str(getattr(entity, "title", "") or "").strip()
                 telegram_title = candidate_title[:150] or None
+                if isinstance(entity, types.Channel):
+                    telegram_chat_type = "supergroup" if entity.megagroup else "channel"
+                elif isinstance(entity, types.Chat):
+                    telegram_chat_type = "group"
                 self._ensure_can_send(entity, media_kinds=media_kinds)
                 try:
                     slowmode_seconds = await self._respect_chat_slow_mode(
@@ -272,6 +279,7 @@ class TelethonGateway:
                     next_send_at=next_send_at,
                     media_kinds=media_kinds,
                     telegram_title=telegram_title,
+                    telegram_chat_type=telegram_chat_type,
                 )
             except GatewayError as exc:
                 code = str(getattr(exc, "code", None) or "gateway_error")
@@ -290,6 +298,7 @@ class TelethonGateway:
                     error_code=code,
                     error=str(getattr(exc, "safe_message", None) or exc)[:500],
                     telegram_title=telegram_title,
+                    telegram_chat_type=telegram_chat_type,
                 )
 
     async def prepare_broadcast_target(self, *, account: Account, target: Target) -> bool:
@@ -501,7 +510,11 @@ class TelethonGateway:
         async with self._account_operation(account.id):
             try:
                 client = await self._ensure_client(account.id)
-                entity = await self._resolve_entity(client, account.id, target.chat_ref)
+                entity = (
+                    await self._join_and_resolve(client, account.id, target)
+                    if self._settings.account_auto_join
+                    else await self._resolve_entity(client, account.id, target.chat_ref)
+                )
                 return await self._recover_membership_gate_for_entity(
                     client,
                     account.id,
@@ -1144,6 +1157,7 @@ class TelethonGateway:
         after_message_id: int,
         limit: int,
         bootstrap: bool = False,
+        backfill_count: int = 0,
     ) -> ParticipantMessageScan:
         """Read a bootstrap cursor or the next page from an approved chat."""
         if account.id is None or target.id is None:
@@ -1151,15 +1165,24 @@ class TelethonGateway:
         async with self._account_operation(account.id):
             try:
                 client = await self._ensure_client(account.id)
-                entity = await self._resolve_entity(client, account.id, target.chat_ref)
-                scan_kwargs: dict[str, int | bool] = {
-                    "limit": 1 if bootstrap else max(1, min(limit, 100))
-                }
-                if not bootstrap:
-                    scan_kwargs.update(
-                        min_id=max(0, after_message_id),
-                        reverse=True,
-                    )
+                entity = (
+                    await self._join_and_resolve(client, account.id, target)
+                    if self._settings.account_auto_join
+                    else await self._resolve_entity(client, account.id, target.chat_ref)
+                )
+                if bootstrap and backfill_count > 0:
+                    scan_kwargs: dict[str, int | bool] = {
+                        "limit": max(1, min(backfill_count, 100)),
+                    }
+                else:
+                    scan_kwargs: dict[str, int | bool] = {
+                        "limit": 1 if bootstrap else max(1, min(limit, 100))
+                    }
+                    if not bootstrap:
+                        scan_kwargs.update(
+                            min_id=max(0, after_message_id),
+                            reverse=True,
+                        )
                 messages = [
                     message
                     async for message in client.iter_messages(  # type: ignore[attr-defined]
@@ -1183,7 +1206,7 @@ class TelethonGateway:
                 for message in messages
                 if (
                     getattr(message, "id", None) is not None
-                    and int(message.id) > after_message_id
+                    and (bootstrap or int(message.id) > after_message_id)
                     and getattr(message, "action", None) is None
                 )
             )
@@ -1576,6 +1599,7 @@ class TelethonGateway:
                         code="recipient_unavailable",
                     )
                 full = (await client(functions.users.GetFullUserRequest(id=entity))).full_user
+                setting_checked_at = utc_now()
                 if int(getattr(full, "id", 0)) != recipient.telegram_user_id:
                     raise PermanentGatewayError(
                         "Telegram вернул настройки другого пользователя",
@@ -1591,6 +1615,14 @@ class TelethonGateway:
                     raise PermanentGatewayError(
                         "сессия аккаунта не авторизована", code="account_unauthorized"
                     )
+                if bool(getattr(me, "bot", False)) or (
+                    account.telegram_user_id is not None and me.id != account.telegram_user_id
+                ):
+                    raise PermanentGatewayError(
+                        "сессия не принадлежит выбранному пользовательскому аккаунту",
+                        code="account_unauthorized",
+                    )
+                previous_period = None
                 if operation_kind == "protect_content":
                     if not all(
                         hasattr(full, name)
@@ -1608,16 +1640,21 @@ class TelethonGateway:
                     already_set = bool(full.noforwards_my_enabled or full.noforwards_peer_enabled)
                     request = functions.messages.ToggleNoForwardsRequest(peer=entity, enabled=True)
                 else:
-                    already_set = (getattr(full, "ttl_period", None) or 0) == auto_delete_seconds
+                    previous_period = int(getattr(full, "ttl_period", None) or 0)
+                    already_set = previous_period == auto_delete_seconds
                     request = functions.messages.SetHistoryTTLRequest(
                         peer=entity, period=int(auto_delete_seconds)
                     )
                 if already_set:
+                    raw_username = getattr(profile, "username", None)
                     return DirectServiceActionResult(
                         recipient.telegram_user_id,
                         changed=False,
-                        username=getattr(profile, "username", None),
+                        username=(str(raw_username).casefold() if raw_username else None),
                         is_premium=bool(getattr(profile, "premium", False)),
+                        previous_auto_delete_seconds=previous_period,
+                        confirmed_auto_delete_seconds=previous_period,
+                        setting_checked_at=setting_checked_at,
                     )
                 await self._ensure_profile_not_blacklisted(profile)
                 await before_action()
@@ -1625,6 +1662,7 @@ class TelethonGateway:
                 updates = await client(request)
                 request_accepted = True
                 checked = (await client(functions.users.GetFullUserRequest(id=entity))).full_user
+                setting_checked_at = utc_now()
                 confirmed = int(getattr(checked, "id", 0)) == recipient.telegram_user_id and (
                     bool(
                         getattr(checked, "noforwards_my_enabled", False)
@@ -1650,7 +1688,12 @@ class TelethonGateway:
                         continue
                     if getattr(message.peer_id, "user_id", None) != recipient.telegram_user_id:
                         continue
-                    if getattr(message.from_id, "user_id", None) != int(me.id):
+                    # from_id is optional in Telegram's private service messages.
+                    # With no explicit author require the outgoing flag instead.
+                    author = getattr(message, "from_id", None)
+                    if (author is not None and getattr(author, "user_id", None) != int(me.id)) or (
+                        author is None and message.out is not True
+                    ):
                         continue
                     action = message.action
                     matches = (
@@ -1667,7 +1710,7 @@ class TelethonGateway:
                         try:
                             saved = await client.get_messages(entity, ids=message.id)
                         except Exception as exc:  # noqa: BLE001 - the setting is already verified
-                            mapped = self._map_rpc_error(exc, context="direct_message")
+                            mapped = self._map_rpc_error(exc, context="direct_service")
                             verification_error = (
                                 mapped
                                 if isinstance(mapped, GatewayError)
@@ -1682,23 +1725,68 @@ class TelethonGateway:
                             and saved.id == message.id
                             and getattr(saved.peer_id, "user_id", None)
                             == recipient.telegram_user_id
-                            and getattr(saved.from_id, "user_id", None) == int(me.id)
+                            and (
+                                getattr(saved.from_id, "user_id", None) == int(me.id)
+                                or (saved.from_id is None and saved.out is True)
+                            )
                             and saved.action == action
                         ):
                             message_id = int(message.id)
                         break
+                if message_id is None and verification_error is None:
+                    verification_error = PermanentGatewayError(
+                        "настройка проверена, но новое сервисное сообщение с нужным "
+                        "действием, получателем и отправителем не подтверждено",
+                        code="service_notification_unconfirmed",
+                    )
             except Exception as exc:  # noqa: BLE001 - distinguish refusals from ambiguous effects
                 if isinstance(exc, GatewayError):
                     raise
                 if request_accepted:
-                    mapped = self._map_rpc_error(exc, context="direct_message")
+                    mapped = self._map_rpc_error(exc, context="direct_service")
                     raise PermanentGatewayError(
                         "настройка запрошена, но проверка результата не завершилась; "
                         "повтор запрещён",
                         code="delivery_unconfirmed",
                     ) from mapped
                 if isinstance(exc, errors.ChatNotModifiedError):
-                    return DirectServiceActionResult(recipient.telegram_user_id, changed=False)
+                    # A refusal to modify is not itself a read-back receipt.
+                    # Confirm the current setting without replaying the write.
+                    try:
+                        checked = (await client(
+                            functions.users.GetFullUserRequest(id=entity)
+                        )).full_user
+                        setting_checked_at = utc_now()
+                    except Exception as read_error:  # noqa: BLE001 - retain uncertain outcome
+                        mapped = self._map_rpc_error(read_error, context="direct_service")
+                        raise PermanentGatewayError(
+                            "Telegram не изменил настройку, но проверить её значение не удалось; "
+                            "автоматический повтор запрещён",
+                            code="delivery_unconfirmed",
+                        ) from mapped
+                    confirmed = int(getattr(checked, "id", 0)) == recipient.telegram_user_id and (
+                        bool(getattr(checked, "noforwards_my_enabled", False)
+                             or getattr(checked, "noforwards_peer_enabled", False))
+                        if operation_kind == "protect_content"
+                        else (getattr(checked, "ttl_period", None) or 0) == auto_delete_seconds
+                    )
+                    if not confirmed:
+                        raise PermanentGatewayError(
+                            "Telegram не подтвердил запрошенную настройку; повтор запрещён",
+                            code="delivery_unconfirmed",
+                        ) from exc
+                    raw_username = getattr(profile, "username", None)
+                    return DirectServiceActionResult(
+                        recipient.telegram_user_id,
+                        changed=False,
+                        username=(str(raw_username).casefold() if raw_username else None),
+                        is_premium=bool(getattr(profile, "premium", False)),
+                        previous_auto_delete_seconds=previous_period,
+                        confirmed_auto_delete_seconds=(
+                            auto_delete_seconds if operation_kind == "auto_delete" else None
+                        ),
+                        setting_checked_at=setting_checked_at,
+                    )
                 if dispatched and (
                     not isinstance(exc, errors.RPCError) or int(exc.code or 0) >= 500
                 ):
@@ -1724,16 +1812,47 @@ class TelethonGateway:
                         "Telegram не поддерживает выбранный период автоудаления",
                         code="service_invalid",
                     ) from exc
-                raise self._map_rpc_error(exc, context="direct_message") from exc
+                raise self._map_rpc_error(exc, context="direct_service") from exc
+        raw_username = getattr(profile, "username", None)
         return DirectServiceActionResult(
             recipient.telegram_user_id,
             changed=True,
             service_message_id=message_id,
-            username=getattr(profile, "username", None),
+            username=(str(raw_username).casefold() if raw_username else None),
             is_premium=bool(getattr(profile, "premium", False)),
             access_hash=getattr(profile, "access_hash", None),
             verification_error=verification_error,
+            previous_auto_delete_seconds=previous_period,
+            confirmed_auto_delete_seconds=(
+                auto_delete_seconds if operation_kind == "auto_delete" else None
+            ),
+            setting_checked_at=setting_checked_at,
         )
+
+    @staticmethod
+    async def _verify_sender_identity(client: object, account: Account) -> object:
+        """Confirm the active Telethon session belongs to this non-bot user account."""
+        me = await client.get_me()  # type: ignore[attr-defined]
+        if me is None:
+            raise PermanentGatewayError(
+                "сессия аккаунта не авторизована", code="account_unauthorized"
+            )
+        is_bot = getattr(me, "bot", False)
+        if isinstance(is_bot, bool) and is_bot:
+            raise PermanentGatewayError(
+                "сессия не принадлежит выбранному пользовательскому аккаунту",
+                code="account_unauthorized",
+            )
+        if (
+            account.telegram_user_id is not None
+            and account.telegram_user_id > 0
+            and getattr(me, "id", None) != account.telegram_user_id
+        ):
+            raise PermanentGatewayError(
+                "сессия не принадлежит выбранному пользовательскому аккаунту",
+                code="account_unauthorized",
+            )
+        return me
 
     async def send_direct_content(
         self,
@@ -1746,6 +1865,7 @@ class TelethonGateway:
         media_path: str | None = None,
         media_kind: str | None = None,
         media_name: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> DirectMessageDelivery:
         """Send one consent-confirmed post to one exact Telegram user."""
 
@@ -1784,11 +1904,18 @@ class TelethonGateway:
         async with self._account_operation(account.id):
             client = await self._ensure_client(account.id)
             sending = False
+
+            async def _before_rpc() -> None:
+                nonlocal sending
+                if before_send is not None:
+                    await before_send()
+                sending = True
+
             try:
+                await self._verify_sender_identity(client, account)
                 entity, profile = await self._resolve_direct_recipient(client, recipient)
                 await self._ensure_profile_not_blacklisted(profile)
                 await self._show_typing_before_send(client, entity, text=rendered_text)
-                sending = True
                 if resolved_media_path is None:
                     sent = await self._send(
                         client,
@@ -1798,6 +1925,7 @@ class TelethonGateway:
                         idempotency_key,
                         html_text=html_text,
                         error_context="direct_message",
+                        before_send=_before_rpc,
                     )
                 else:
                     sent = await self._send_media(
@@ -1810,6 +1938,7 @@ class TelethonGateway:
                         media_path=resolved_media_path,
                         media_kind=str(media_kind),
                         error_context="direct_message",
+                        before_send=_before_rpc,
                     )
                 await self._verify_direct_delivery(
                     client,
@@ -1955,8 +2084,43 @@ class TelethonGateway:
                     raise PermanentGatewayError(
                         "Сессия не авторизована", code="account_unauthorized"
                     )
+                if bool(getattr(me, "bot", False)) or (
+                    account.telegram_user_id is not None and me.id != account.telegram_user_id
+                ):
+                    raise PermanentGatewayError(
+                        "Сессия не соответствует выбранному аккаунту",
+                        code="account_identity_mismatch",
+                    )
                 is_premium = bool(getattr(me, "premium", False))
-                max_caption_length = 2048 if is_premium else 200
+                from proxima_traffic.story_content import telegram_json
+
+                app_config = await client(functions.help.GetAppConfigRequest(hash=0))
+                try:
+                    config = telegram_json(app_config.config)
+                    entities_mode = config["stories_entities"]
+                    max_caption_length = int(config[
+                        "story_caption_length_limit_premium" if is_premium
+                        else "story_caption_length_limit_default"
+                    ])
+                    if entities_mode not in {"enabled", "premium", "disabled"} or not (
+                        1 <= max_caption_length <= 65536
+                    ):
+                        raise ValueError("invalid story configuration")
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    raise TemporaryGatewayError(
+                        "Не удалось подтвердить ограничения отметок и подписи Telegram",
+                        code="story_configuration_unavailable", retry_after=300,
+                    ) from exc
+                if entities_mode == "disabled":
+                    raise PermanentGatewayError(
+                        "Telegram отключил отметки в подписях историй",
+                        code="story_mentions_disabled",
+                    )
+                if entities_mode == "premium" and not is_premium:
+                    raise PermanentGatewayError(
+                        "Telegram разрешает отметки в историях только Premium-аккаунтам",
+                        code="story_mentions_require_premium",
+                    )
 
                 try:
                     can_send = await client(
@@ -1965,9 +2129,14 @@ class TelethonGateway:
                     count_remains = getattr(can_send, "count_remains", None)
                     if count_remains is not None and count_remains <= 0:
                         raise TemporaryGatewayError(
-                            "исчерпан дневной лимит историй на аккаунте",
-                            code="story_daily_limit_reached",
-                            retry_after=43200,
+                            "Нет свободных слотов активных историй; "
+                            "повторная проверка через 5 минут",
+                            code="story_slots_full", retry_after=300,
+                        )
+                    if count_remains is None and can_send is not True:
+                        raise TemporaryGatewayError(
+                            "Telegram не подтвердил право публикации истории",
+                            code="story_permission_unconfirmed", retry_after=300,
                         )
                 except GatewayError:
                     raise
@@ -1975,10 +2144,12 @@ class TelethonGateway:
                     mapped = self._map_rpc_error(exc, context="can_send_story")
                     if isinstance(mapped, GatewayError):
                         raise mapped from exc
+                    raise
 
                 from proxima_traffic.story_content import story_caption, story_link_url
 
                 verified = []
+                verified_profiles = []
                 usernames = []
                 for subscriber in tagged_subscribers:
                     try:
@@ -1999,6 +2170,7 @@ class TelethonGateway:
                     username = getattr(profile, "username", None)
                     if username:
                         verified.append(subscriber.id)
+                        verified_profiles.append(profile)
                         usernames.append(username)
                 if not verified:
                     raise PermanentGatewayError("Нет доступных получателей для отметки",
@@ -2015,6 +2187,11 @@ class TelethonGateway:
                 media_areas = None
                 found_url = story_link_url(caption or "")
                 if found_url:
+                    if int(config.get("stories_area_url_max", 0)) < 1:
+                        raise PermanentGatewayError(
+                            "Telegram не разрешает ссылку-стикер в этой истории",
+                            code="content_invalid",
+                        )
                     media_areas = [
                         types.MediaAreaUrl(
                             coordinates=types.MediaAreaCoordinates(
@@ -2031,6 +2208,9 @@ class TelethonGateway:
                 uploaded_media = await self._prepare_story_media(
                     client, resolved_media_path, media_kind,
                 )
+
+                for profile in verified_profiles:
+                    await self._ensure_profile_not_blacklisted(profile)
 
                 random_id = self._message_random_id(idempotency_key)
                 if before_send is not None:
@@ -2052,19 +2232,52 @@ class TelethonGateway:
 
                 story_id = 0
                 updates = getattr(result, "updates", [])
+                if getattr(result, "update", None) is not None:
+                    updates = [*updates, result.update]
                 for upd in updates:
                     if isinstance(upd, types.UpdateStoryID) and upd.random_id == random_id:
                         story_id = upd.id
                         break
-                    if (isinstance(upd, types.UpdateStory)
-                            and isinstance(upd.peer, types.PeerUser)
-                            and upd.peer.user_id == me.id):
-                        story_id = upd.story.id
                 if story_id <= 0:
                     raise PermanentGatewayError(
                         "Telegram не вернул ID опубликованной истории; повтор отключён",
                         code="delivery_unconfirmed",
                     )
+                try:
+                    saved = await client(functions.stories.GetStoriesByIDRequest(
+                        peer=types.InputPeerSelf(), id=[story_id]
+                    ))
+                    story = next((
+                        item for item in getattr(saved, "stories", ())
+                        if isinstance(item, types.StoryItem) and item.id == story_id
+                    ), None)
+                    expected_mentions = {(entity.offset, entity.length) for entity in entities}
+                    actual_mentions = {
+                        (entity.offset, entity.length) for entity in (story.entities or ())
+                        if isinstance(entity, types.MessageEntityMention)
+                    } if story else set()
+                    if (
+                        story is None or story.caption != message_text
+                        or not expected_mentions <= actual_mentions
+                        or story.public is not True
+                        or ensure_utc(story.expire_date) <= utc_now()
+                        or isinstance(story.media, types.MessageMediaEmpty)
+                        or (found_url and not any(
+                            isinstance(area, types.MediaAreaUrl) and area.url == found_url
+                            for area in (story.media_areas or ())
+                        ))
+                    ):
+                        raise ValueError("история или отметки не совпадают с запросом")
+                except Exception as verify_error:
+                    mapped = (
+                        verify_error if isinstance(verify_error, GatewayError)
+                        else self._map_rpc_error(verify_error, context="send_story")
+                    )
+                    raise PermanentGatewayError(
+                        "История отправлена, но её содержимое и отметки не подтверждены; "
+                        "автоматическая повторная публикация запрещена",
+                        code="delivery_unconfirmed",
+                    ) from mapped
                 username = getattr(me, "username", None)
                 story_url = f"https://t.me/{username}/s/{story_id}" if username else None
 
@@ -2077,6 +2290,13 @@ class TelethonGateway:
                 )
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, GatewayError):
+                    if dispatched and exc.code in {
+                        "network_error", "rpc_error", "account_operation_lease_lost"
+                    }:
+                        raise PermanentGatewayError(
+                            "Ответ после публикации потерян; повтор запрещён",
+                            code="delivery_unconfirmed",
+                        ) from exc
                     raise
                 mapped = self._map_rpc_error(exc, context="send_story")
                 if dispatched and getattr(mapped, "code", None) in {"network_error", "rpc_error"}:
@@ -2118,29 +2338,68 @@ class TelethonGateway:
             reaction_sent = False
             chosen_emoji = None
             reacted_id = None
+            result_code = None
             try:
+                me = await client.get_me()
+                if me is None or bool(getattr(me, "bot", False)) or (
+                    account.telegram_user_id is not None and me.id != account.telegram_user_id
+                ):
+                    raise PermanentGatewayError(
+                        "Сессия не соответствует выбранному аккаунту",
+                        code="account_identity_mismatch",
+                    )
                 entity, _profile = await self._resolve_direct_recipient(
                     client, recipient, for_invite=False
                 )
                 await self._ensure_profile_not_blacklisted(_profile)
                 input_peer = await client.get_input_entity(entity)
                 response = await client(functions.stories.GetPeerStoriesRequest(peer=input_peer))
+                if not isinstance(getattr(getattr(response, "stories", None), "stories", None),
+                                  (list, tuple)):
+                    raise TemporaryGatewayError(
+                        "Telegram не вернул корректный список историй",
+                        code="story_response_invalid", retry_after=60,
+                    )
                 raw = getattr(getattr(response, "stories", None), "stories", [])
+                peer = getattr(getattr(response, "stories", None), "peer", None)
+                if peer is not None and (
+                    getattr(peer, "user_id", None) != recipient.telegram_user_id
+                ):
+                    raise PermanentGatewayError(
+                        "Telegram вернул истории другого пользователя",
+                        code="recipient_identity_mismatch",
+                    )
+                skipped_ids = [item.id for item in raw if isinstance(item, types.StoryItemSkipped)]
+                if skipped_ids:
+                    hydrated = await client(functions.stories.GetStoriesByIDRequest(
+                        peer=input_peer, id=skipped_ids[:100]
+                    ))
+                    raw = [item for item in raw if not isinstance(item, types.StoryItemSkipped)]
+                    raw.extend(item for item in getattr(hydrated, "stories", ())
+                               if item.id in skipped_ids)
                 active = [
                     item for item in raw
                     if isinstance(item, types.StoryItem)
                     and item.id > 0
                     and (not item.expire_date or ensure_utc(item.expire_date) > utc_now())
-                    and not isinstance(item.media, types.MessageMediaEmpty)
+                    and isinstance(item.media, (
+                        types.MessageMediaPhoto, types.MessageMediaDocument
+                    ))
                 ]
                 found = len(active)
                 selected = sorted({item.id for item in active if item.id not in excluded_story_ids})
-                selected = selected[:max_stories] if max_stories is not None else selected
+                if max_stories is not None:
+                    if max_stories < 0:
+                        raise PermanentGatewayError(
+                            "Неверный лимит просмотров", code="content_invalid"
+                        )
+                    selected = selected[:max_stories]
                 if not selected:
                     return StoryViewResult(
                         telegram_user_id=recipient.telegram_user_id, stories_found=found,
                         stories_viewed=0, has_active_stories=bool(found),
                     )
+                await self._ensure_profile_not_blacklisted(_profile)
                 if before_send is not None:
                     await before_send()
                 views_dispatched = True
@@ -2148,8 +2407,9 @@ class TelethonGateway:
                     peer=input_peer, id=selected,
                 ))
                 if confirmed is not True:
-                    raise TemporaryGatewayError(
-                        "Telegram не подтвердил просмотры", code="views_unconfirmed"
+                    raise PermanentGatewayError(
+                        "Telegram не подтвердил результат запроса просмотров; повтор запрещён",
+                        code="delivery_unconfirmed",
                     )
                 viewed = tuple(selected)
                 if before_send is not None:
@@ -2158,23 +2418,49 @@ class TelethonGateway:
                     peer=input_peer, max_id=max(selected)
                 ))
                 if send_reaction:
+                    await self._ensure_profile_not_blacklisted(_profile)
                     if before_send is not None:
                         await before_send()
                     chosen_emoji = random.choice(
                         STORY_REACTIONS if choices == "random" else choices.split(",")
                     )
                     reacted_id = max(selected)
-                    await client(functions.stories.SendReactionRequest(
-                        peer=input_peer, story_id=reacted_id,
-                        reaction=types.ReactionEmoji(emoticon=chosen_emoji), add_to_recent=True,
+                    target_story = next(item for item in active if item.id == reacted_id)
+                    existing_reaction = getattr(target_story, "sent_reaction", None)
+                    already_set = (
+                        isinstance(existing_reaction, types.ReactionEmoji)
+                        and existing_reaction.emoticon == chosen_emoji
+                    )
+                    if not already_set:
+                        await client(functions.stories.SendReactionRequest(
+                            peer=input_peer, story_id=reacted_id,
+                            reaction=types.ReactionEmoji(emoticon=chosen_emoji), add_to_recent=True,
+                        ))
+                    else:
+                        result_code = "story_reaction_already_set"
+                    checked = await client(functions.stories.GetStoriesByIDRequest(
+                        peer=input_peer, id=[reacted_id]
                     ))
-                    reaction_sent = True
+                    story = next((
+                        item for item in getattr(checked, "stories", ())
+                        if isinstance(item, types.StoryItem) and item.id == reacted_id
+                    ), None)
+                    if not (
+                        story is not None and isinstance(story.sent_reaction, types.ReactionEmoji)
+                        and story.sent_reaction.emoticon == chosen_emoji
+                    ):
+                        raise PermanentGatewayError(
+                            "Просмотры подтверждены, реакция в истории не подтверждена",
+                            code="story_reaction_unconfirmed",
+                        )
+                    reaction_sent = not already_set
                 return StoryViewResult(
                     telegram_user_id=recipient.telegram_user_id, stories_found=found,
                     stories_viewed=len(viewed), reaction_sent=reaction_sent,
                     reaction_emoji=chosen_emoji if reaction_sent else None,
                     has_active_stories=bool(found), viewed_story_ids=viewed,
                     reacted_story_id=reacted_id if reaction_sent else None,
+                    result_code=result_code,
                 )
             except Exception as exc:
                 mapped = exc if isinstance(exc, GatewayError) else self._map_rpc_error(
@@ -2210,6 +2496,7 @@ class TelethonGateway:
         async with self._account_operation(account.id):
             try:
                 client = await self._ensure_client(account.id)
+                await self._verify_sender_identity(client, account)
                 destination = await self._resolve_subscriber_invite_destination(
                     client, account.id, destination_ref
                 )
@@ -2251,6 +2538,7 @@ class TelethonGateway:
             dispatched = False
             try:
                 client = await self._ensure_client(account.id)
+                await self._verify_sender_identity(client, account)
                 destination = await self._resolve_subscriber_invite_destination(
                     client, account.id, destination_ref
                 )
@@ -2864,15 +3152,20 @@ class TelethonGateway:
 
         for _ in range(2):
             client = await self._build_client(account_id)
-            current_generation = await self._account_connection_generation(account_id)
-            if current_generation == generation:
-                self._clients[account_id] = client
-                client_generations[account_id] = generation
-                return client
             try:
-                await client.disconnect()  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001 - retry with the newly committed route
-                logger.debug("changed-route client disconnect failed", exc_info=True)
+                current_generation = await self._account_connection_generation(account_id)
+                if current_generation == generation:
+                    self._clients[account_id] = client
+                    client_generations[account_id] = generation
+                    return client
+            finally:
+                # Until publication into the cache, this scope alone owns the
+                # connected client, including cancellation during the DB read.
+                if self._clients.get(account_id) is not client:
+                    try:
+                        await client.disconnect()  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001 - preserve the connection/check outcome
+                        logger.debug("unpublished client disconnect failed", exc_info=True)
             generation = current_generation
         raise TemporaryGatewayError(
             "Маршрут аккаунта изменился во время подключения",
@@ -2926,12 +3219,12 @@ class TelethonGateway:
                 client.connect(), timeout=self._settings.account_connect_timeout_seconds
             )
             authorized = await client.is_user_authorized()
-        except Exception as exc:  # noqa: BLE001 - normalize connect/auth failures for workers
+        except (Exception, asyncio.CancelledError) as exc:
             try:
                 await client.disconnect()
             except Exception:  # noqa: BLE001 - the original connection failure is authoritative
                 logger.debug("failed Telegram client cleanup after connect error", exc_info=True)
-            if isinstance(exc, GatewayError):
+            if isinstance(exc, (GatewayError, asyncio.CancelledError)):
                 raise
             raise self._map_rpc_error(exc, context="connect") from exc
         if not authorized:
@@ -4788,10 +5081,16 @@ class TelethonGateway:
                     "Telegram принял отправку, но проверка личного сообщения не удалась",
                     code="delivery_unconfirmed",
                 ) from exc
+            actual_text = getattr(message, "message", None)
+            text_matches = expected_text is None or (
+                isinstance(actual_text, str)
+                and actual_text.replace("\r\n", "\n").strip()
+                == expected_text.replace("\r\n", "\n").strip()
+            )
             if (
                 self._message_is_present(message, message_id)
                 and getattr(message, "out", False)
-                and (expected_text is None or getattr(message, "message", None) == expected_text)
+                and text_matches
                 and (not expect_media or getattr(message, "media", None) is not None)
             ):
                 return
@@ -4848,7 +5147,16 @@ class TelethonGateway:
         """
         from telethon import functions, types, utils  # noqa: PLC0415
 
-        await client(
+        target_msg = await self._fetch_message_for_verification(client, entity, message_id)
+        if not self._message_is_present(target_msg, message_id):
+            raise PermanentGatewayError(
+                f"целевое сообщение {message_id} удалено из чата",
+                code="post_deleted_by_moderation",
+            )
+        if self._reaction_is_selected(target_msg, message_id, emoji):
+            return
+
+        result = await client(
             functions.messages.SendReactionRequest(
                 peer=utils.get_input_peer(entity),
                 msg_id=message_id,
@@ -4857,7 +5165,15 @@ class TelethonGateway:
                 add_to_recent=False,
             )
         )
-        await self._verify_reaction_delivery(client, entity, message_id, emoji)
+        effective_message_id = message_id
+        for upd in getattr(result, "updates", ()) or ():
+            if (
+                isinstance(upd, types.UpdateMessageReactions)
+                and getattr(upd, "msg_id", None) is not None
+            ):
+                effective_message_id = int(upd.msg_id)
+                break
+        await self._verify_reaction_delivery(client, entity, effective_message_id, emoji)
 
     async def _verify_reaction_delivery(self, client, entity, message_id: int, emoji: str) -> None:
         """Confirm that this account's requested reaction is visible in Telegram."""
@@ -4903,10 +5219,12 @@ class TelethonGateway:
         if not cls._message_is_present(message, message_id):
             return False
         reactions = getattr(message, "reactions", None)
+        target_emoji = (emoji or "").strip("\ufe0f")
         for result in getattr(reactions, "results", None) or ():
             reaction = getattr(result, "reaction", None)
+            actual_emoji = (getattr(reaction, "emoticon", "") or "").strip("\ufe0f")
             if (
-                getattr(reaction, "emoticon", None) == emoji
+                actual_emoji == target_emoji
                 and getattr(result, "chosen_order", None) is not None
             ):
                 return True
@@ -5085,23 +5403,31 @@ class TelethonGateway:
                 f"{context}: message disappeared after send", code="delivery_unconfirmed"
             )
         if context in {"send_story", "can_send_story"}:
-            story_flood = re.fullmatch(r"STORY_SEND_FLOOD_(?:WEEKLY|MONTHLY)_(\d+)", rpc_message)
+            story_flood = re.fullmatch(r"STORY_SEND_FLOOD_(WEEKLY|MONTHLY)_(\d+)", rpc_message)
             if story_flood or rpc_message in {
                 "STORY_SEND_FLOOD_WEEKLY", "STORY_SEND_FLOOD_MONTHLY"
             }:
                 wait = (
-                    int(story_flood.group(1)) if story_flood
-                    else int(getattr(exc, "seconds", 43200))
+                    int(story_flood.group(2)) if story_flood
+                    else int(getattr(exc, "seconds", 3600))
                 )
                 return TemporaryGatewayError(
-                    "Telegram ограничил публикацию историй", retry_after=max(1, wait),
-                    code="story_daily_limit_reached",
+                    "Telegram ограничил публикации по недельной или месячной квоте; "
+                    "без срока сервера применяется час до повторной проверки",
+                    retry_after=max(1, wait),
+                    code="story_weekly_limit_reached" if "WEEKLY" in rpc_message
+                    else "story_monthly_limit_reached",
                 )
 
-            if rpc_message in {"STORIES_TOO_MUCH", "STORY_SEND_FLOOD"}:
+            if rpc_message == "STORIES_TOO_MUCH":
                 return TemporaryGatewayError(
-                    "достигнут дневной лимит историй на аккаунте",
-                    retry_after=43200,
+                    "Нет свободных слотов активных историй; повторная проверка через 5 минут",
+                    retry_after=300, code="story_slots_full",
+                )
+            if rpc_message == "STORY_SEND_FLOOD":
+                return TemporaryGatewayError(
+                    "Telegram ограничил публикации; пауза программы до повторной проверки",
+                    retry_after=3600,
                     code="story_daily_limit_reached",
                 )
             if rpc_message in {"PREMIUM_ACCOUNT_REQUIRED", "STORY_FEATURE_PREMIUM_REQUIRED"}:
@@ -5384,7 +5710,26 @@ class TelethonGateway:
                 "Telegram явно отказал в запросе; точная причина не распознана",
                 code="invite_request_rejected",
             )
-        direct_context = context == "direct_message"
+        direct_context = context in {"direct_message", "direct_service"}
+        if context == "direct_service" and (
+            isinstance(exc, errors.PremiumAccountRequiredError)
+            or rpc_message in {
+                "CONTACT_REQUIRE_PREMIUM", "PREMIUM_ACCOUNT_REQUIRED", "PRIVACY_PREMIUM_REQUIRED"
+            }
+        ):
+            return PermanentGatewayError(
+                "Telegram потребовал Premium при изменении настройки диалога; "
+                "конкретная сторона ограничения не подтверждена",
+                code="service_premium_required",
+            )
+        if context == "direct_service" and (
+            rpc_message == "ALLOW_PAYMENT_REQUIRED"
+            or rpc_message.startswith("ALLOW_PAYMENT_REQUIRED_")
+        ):
+            return PermanentGatewayError(
+                "Telegram потребовал оплату при изменении настройки; Stars не списываются",
+                code="service_payment_required",
+            )
         if direct_context and (
             isinstance(exc, (errors.UserDeactivatedBanError, errors.UserDeactivatedError))
             or rpc_message

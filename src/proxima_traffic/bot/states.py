@@ -21,6 +21,11 @@ class AccountNameEditState(StatesGroup):
     confirm = State()
 
 
+class AccountUsernameEditState(StatesGroup):
+    text = State()
+    confirm = State()
+
+
 class AccountBulkNameState(StatesGroup):
     confirm = State()
 
@@ -42,6 +47,7 @@ class AccountAboutEditState(StatesGroup):
 class AccountAboutBulkState(StatesGroup):
     text = State()
     confirm = State()
+    clear_confirm = State()
 
 
 class AccountGroupCreateState(StatesGroup):
@@ -284,10 +290,12 @@ class ProxyGroupCreateState(StatesGroup):
 class StoryTaggingCreateState(StatesGroup):
     name = State()
     subscriber_list = State()
+    segment = State()
     media = State()
     caption = State()
     tags_per_story = State()
     total_tags = State()
+    cooldown = State()
     accounts = State()
     confirm = State()
 
@@ -295,6 +303,7 @@ class StoryTaggingCreateState(StatesGroup):
 class StoryViewerCreateState(StatesGroup):
     name = State()
     subscriber_list = State()
+    segment = State()
     send_reaction = State()
     reaction_emoji = State()
     delay_range = State()

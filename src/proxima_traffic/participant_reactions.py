@@ -16,12 +16,14 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from proxima_traffic.account_state import session_fingerprint
 from proxima_traffic.config import Settings
+from proxima_traffic.db import is_transient_sqlite_lock
 from proxima_traffic.failure_policy import (
     ACCOUNT_TARGET_BLOCK_CODES,
     ACCOUNT_WIDE_CODES,
@@ -318,9 +320,12 @@ class ParticipantReactionService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - scanning or claiming must not stop the worker
-                logger.exception("Participant-reaction worker iteration failed")
-                if reporter is not None:
-                    await reporter(exc)
+                if isinstance(exc, OperationalError) and is_transient_sqlite_lock(exc):
+                    logger.warning("Participant-reaction worker waits for a busy SQLite writer")
+                else:
+                    logger.exception("Participant-reaction worker iteration failed")
+                    if reporter is not None:
+                        await reporter(exc)
             else:
                 if reporter is not None:
                     await reporter()
@@ -364,6 +369,17 @@ class ParticipantReactionService:
                 return
             accounts = await self._accounts_for_rule(session, rule)
             targets = await self._targets_for_rule(session, rule)
+            own_sender_ids: set[int] = set()
+            if accounts and targets:
+                own_sender_ids.update(
+                    await session.scalars(
+                        select(Account.telegram_user_id).where(
+                            Account.ownership_confirmed.is_(True),
+                            Account.telegram_user_id.is_not(None),
+                        )
+                    )
+                )
+            # Assign after the last SELECT so autoflush cannot obtain the writer early.
             rule.last_scanned_at = utc_now()
             if not accounts:
                 rule.last_error = "no eligible reactor account"
@@ -375,14 +391,6 @@ class ParticipantReactionService:
                 rule.last_error_code = "target_list_empty"
                 await session.commit()
                 return
-            own_sender_ids = set(
-                await session.scalars(
-                    select(Account.telegram_user_id).where(
-                        Account.ownership_confirmed.is_(True),
-                        Account.telegram_user_id.is_not(None),
-                    )
-                )
-            )
             await session.commit()
         failed_targets = 0
         for target in targets:
@@ -465,6 +473,7 @@ class ParticipantReactionService:
                     after_message_id=checkpoint,
                     limit=self._settings.participant_reactions_scan_limit,
                     bootstrap=bootstrap,
+                    backfill_count=self._settings.participant_reactions_backfill_count,
                 )
             except Exception as exc:  # noqa: BLE001 - try another eligible route
                 last_error = exc
@@ -520,8 +529,10 @@ class ParticipantReactionService:
             newest_id = max(
                 (item.message_id for item in messages), default=state.last_seen_message_id
             )
-            # First sighting only establishes the cursor: old chat history is never engaged.
-            if not state.primed:
+            is_initial = not state.primed
+            backfill_count = int(self._settings.participant_reactions_backfill_count)
+            # First sighting only establishes the cursor when backfill is not requested.
+            if is_initial and backfill_count <= 0:
                 state.primed = True
                 state.last_seen_message_id = newest_id
                 state.last_scanned_at = now
@@ -550,14 +561,16 @@ class ParticipantReactionService:
                 or resume_at <= now
             ]
             reactor_pool = ready_accounts or accounts
+
+            valid_messages = []
             for message in messages:
-                if message.message_id <= state.last_seen_message_id:
+                if not is_initial and message.message_id <= state.last_seen_message_id:
                     continue
                 if (
                     message.sender_id is None
                     or message.sender_id <= 0
                     or message.sender_id in own_sender_ids
-                    or message.sender_id in recent_sender_ids
+                    or (sender_cooldown > 0 and message.sender_id in recent_sender_ids)
                     or message.is_bot
                     or message.is_outgoing
                 ):
@@ -569,12 +582,27 @@ class ParticipantReactionService:
                     continue
                 if not self._sample(rule, target_id, message.message_id):
                     continue
+                valid_messages.append(message)
+                if sender_cooldown > 0 and message.sender_id is not None:
+                    recent_sender_ids.add(int(message.sender_id))
+
+            if is_initial and backfill_count > 0:
+                valid_messages.sort(key=lambda m: m.message_id)
+                valid_messages = valid_messages[-backfill_count:]
+
+            for idx, message in enumerate(valid_messages):
                 reactor = self._pick_reactor(
                     rule,
                     target_id,
                     message.message_id,
                     reactor_pool,
                 )
+                emoji = self._pick_emoji(rule, target_id, message.message_id)
+                if is_initial:
+                    delay_seconds = 15 + idx * 25 + (self._digest(rule, target_id, message.message_id) % 15)
+                else:
+                    delay_seconds = self._delay(rule, target_id, message.message_id)
+
                 session.add(
                     ParticipantReactionTask(
                         rule_id=rule.id,
@@ -582,12 +610,12 @@ class ParticipantReactionService:
                         reactor_account_id=reactor.id,
                         message_id=message.message_id,
                         source_sender_id=message.sender_id,
-                        emoji=rule.emoji,
+                        emoji=emoji,
                         scheduled_for=now
-                        + timedelta(seconds=self._delay(rule, target_id, message.message_id)),
+                        + timedelta(seconds=delay_seconds),
                     )
                 )
-                recent_sender_ids.add(int(message.sender_id))
+            state.primed = True
             state.last_seen_message_id = newest_id
             state.last_scanned_at = now
             state.last_error = None
@@ -777,7 +805,7 @@ class ParticipantReactionService:
             return
 
         async def deliver() -> None:
-            cancellation = await self._delivery_cancellation(task_id, token)
+            cancellation = await self._delivery_cancellation(task_id, token, account)
             if cancellation is not None:
                 raise _ParticipantReactionDeliveryCancelled(*cancellation)
             await self._gateway.send_reaction(
@@ -933,14 +961,23 @@ class ParticipantReactionService:
 
     async def recover_expired_leases(self) -> int:
         now = utc_now()
+        expired = (
+            ParticipantReactionTask.status == ParticipantReactionTaskStatus.RUNNING,
+            ParticipantReactionTask.lease_until.is_not(None),
+            ParticipantReactionTask.lease_until < now,
+        )
         async with self._session_factory() as session:
+            candidate = await session.scalar(
+                select(ParticipantReactionTask.id).where(*expired).limit(1)
+            )
+            if candidate is None:
+                return 0
+        async with self._session_factory() as session:
+            # A renewed lease must never be overwritten by a stale ORM snapshot.
+            await session.execute(text("BEGIN IMMEDIATE"))
             tasks = list(
                 await session.scalars(
-                    select(ParticipantReactionTask).where(
-                        ParticipantReactionTask.status == ParticipantReactionTaskStatus.RUNNING,
-                        ParticipantReactionTask.lease_until.is_not(None),
-                        ParticipantReactionTask.lease_until < now,
-                    )
+                    select(ParticipantReactionTask).where(*expired)
                 )
             )
             for task in tasks:
@@ -1037,10 +1074,16 @@ class ParticipantReactionService:
                 or state.membership_status
                 in {
                     MembershipStatus.BANNED,
-                    MembershipStatus.NOT_MEMBER,
                     MembershipStatus.UNAVAILABLE,
-                    MembershipStatus.JOIN_PENDING,
                 }
+                or (
+                    require_send_capacity
+                    and state.membership_status
+                    in {
+                        MembershipStatus.NOT_MEMBER,
+                        MembershipStatus.JOIN_PENDING,
+                    }
+                )
             ):
                 continue
             eligible.append(account)
@@ -1141,11 +1184,24 @@ class ParticipantReactionService:
         self,
         task_id: int,
         token: str,
+        expected_account: Account,
     ) -> tuple[str, str] | None:
         """Recheck operator intent at the last safe point before Telegram is called."""
 
         async with self._session_factory() as session:
             task = await self._require_running(session, task_id, token)
+            account = await session.get(Account, task.reactor_account_id)
+            if (
+                account is None
+                or account.id != expected_account.id
+                or not self._is_valid_account(account)
+                or account.operator_paused
+                or session_fingerprint(account) != session_fingerprint(expected_account)
+            ):
+                return "reactor state or session changed before send", "reactor_unavailable"
+            resume_at = self._runner.account_resume_at(account)
+            if resume_at is not None and resume_at > utc_now():
+                raise AccountSendDeferred(resume_at)
             rule = await session.get(ParticipantReactionRule, task.rule_id)
             if rule is None:
                 return "reaction rule was deleted", "rule_archived"
@@ -1207,20 +1263,24 @@ class ParticipantReactionService:
         for rule_id, status, count in status_result:
             status_counts[int(rule_id)][status] = int(count)
         list_names = dict(
+            (
+                await session.execute(
+                    select(TargetList.id, TargetList.name).where(TargetList.id.in_(list_ids))
+                )
+            ).all()
+        )
+        target_result = (
             await session.execute(
-                select(TargetList.id, TargetList.name).where(TargetList.id.in_(list_ids))
+                select(TargetListItem.target_list_id, func.count(TargetListItem.id))
+                .join(Target, Target.id == TargetListItem.target_id)
+                .where(
+                    TargetListItem.target_list_id.in_(list_ids),
+                    TargetListItem.enabled.is_(True),
+                    Target.quality_status != "bad",
+                )
+                .group_by(TargetListItem.target_list_id)
             )
-        )
-        target_result = await session.execute(
-            select(TargetListItem.target_list_id, func.count(TargetListItem.id))
-            .join(Target, Target.id == TargetListItem.target_id)
-            .where(
-                TargetListItem.target_list_id.in_(list_ids),
-                TargetListItem.enabled.is_(True),
-                Target.quality_status != "bad",
-            )
-            .group_by(TargetListItem.target_list_id)
-        )
+        ).all()
         target_counts = {int(list_id): int(count) for list_id, count in target_result}
         return [
             ParticipantReactionRuleView(
@@ -1360,6 +1420,29 @@ class ParticipantReactionService:
 
     def _delay(self, rule: ParticipantReactionRule, target_id: int, message_id: int) -> int:
         return 8 + self._digest(rule, target_id, message_id) % 23
+
+    def _pick_emoji(
+        self,
+        rule: ParticipantReactionRule,
+        target_id: int,
+        message_id: int,
+    ) -> str:
+        digest = self._digest(rule, target_id, message_id)
+        if "," in rule.emoji:
+            choices = [e.strip() for e in rule.emoji.split(",") if e.strip() in _ALLOWED_EMOJI]
+            if choices:
+                return choices[digest % len(choices)]
+        pct = digest % 100
+        if rule.emoji == "❤️" or "❤️" in rule.emoji:
+            if pct < 65:
+                return "❤️"
+            elif pct < 85:
+                return "🔥"
+            elif pct < 95:
+                return "👍"
+            else:
+                return "⚡"
+        return rule.emoji
 
     @staticmethod
     async def _require_running(

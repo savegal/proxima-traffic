@@ -14,12 +14,13 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from proxima_traffic.account_state import session_fingerprint
 from proxima_traffic.content import (
     BroadcastContentVariant,
     ContentError,
@@ -88,6 +89,14 @@ from proxima_traffic.models import (
     ReactionTaskStatus,
     RunStatus,
     RunStep,
+    StoryCampaignStatus,
+    StoryTaggingCampaign,
+    StoryTaggingTask,
+    StoryTaskStatus,
+    StoryViewerCampaign,
+    StoryViewerCampaignStatus,
+    StoryViewerTask,
+    StoryViewerTaskStatus,
     Subscriber,
     SubscriberInviteLaunch,
     SubscriberInviteTask,
@@ -191,6 +200,10 @@ class GlobalStopSummary:
     direct_message_tasks: int = 0
     subscriber_invite_launches: int = 0
     subscriber_invite_tasks: int = 0
+    story_tagging_campaigns: int = 0
+    story_tagging_tasks: int = 0
+    story_viewer_campaigns: int = 0
+    story_viewer_tasks: int = 0
 
     @property
     def task_count(self) -> int:
@@ -203,6 +216,8 @@ class GlobalStopSummary:
             + self.participant_reaction_tasks
             + self.direct_message_tasks
             + self.subscriber_invite_tasks
+            + self.story_tagging_tasks
+            + self.story_viewer_tasks
         )
 
     @property
@@ -211,7 +226,12 @@ class GlobalStopSummary:
 
     @property
     def launch_count(self) -> int:
-        return self.direct_launches + self.subscriber_invite_launches
+        return (
+            self.direct_launches
+            + self.subscriber_invite_launches
+            + self.story_tagging_campaigns
+            + self.story_viewer_campaigns
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,12 +284,13 @@ async def release_campaign_mention_reservations(
 ) -> None:
     """Release only the mention reservations owned by the supplied runs."""
 
-    if not run_ids:
-        return
-    query = update(CampaignMentionState).where(CampaignMentionState.reserved_run_id.in_(run_ids))
-    if keep_user_ids:
-        query = query.where(CampaignMentionState.telegram_user_id.not_in(keep_user_ids))
-    await session.execute(query.values(reserved_run_id=None, reserved_until=None))
+    for offset in range(0, len(run_ids), 500):
+        query = update(CampaignMentionState).where(
+            CampaignMentionState.reserved_run_id.in_(run_ids[offset : offset + 500])
+        )
+        if keep_user_ids:
+            query = query.where(CampaignMentionState.telegram_user_id.not_in(keep_user_ids))
+        await session.execute(query.values(reserved_run_id=None, reserved_until=None))
 
 
 async def hold_uncertain_campaign_mention_reservations(
@@ -1241,6 +1262,20 @@ class CampaignRunner:
                 candidate_time = account_resume_at
             candidates.append((candidate_time, order, candidate_id))
         if not candidates:
+            if repeat_forever:
+                run.error_code = "repeat_stopped_no_sender"
+                run.error = (
+                    "Продолжение потока остановлено: в выбранном пуле нет "
+                    "доступного аккаунта с разрешённым маршрутом в этот чат"
+                )
+                add_audit_event(
+                    session,
+                    event_type="run.timer_repeat_stopped",
+                    entity_type="campaign_run",
+                    entity_id=run.id,
+                    details={"reason": run.error_code, "target_id": target_id},
+                    actor="worker",
+                )
             return
         scheduled_for, _, next_account_id = min(
             candidates,
@@ -1971,7 +2006,10 @@ class CampaignRunner:
                     raise ConflictError(
                         "настроенный шлюз не поддерживает форматирование или медиа в цепочках"
                     )
-                await self._mark_campaign_dispatch(run, sender.id, target.id, idempotency_key)
+                await self._mark_campaign_dispatch(
+                    run, sender.id, target.id, idempotency_key,
+                    expected_session_fingerprint=session_fingerprint(sender),
+                )
                 sent = await self._gateway.send_message(
                     account=sender,
                     target=target,
@@ -1981,7 +2019,8 @@ class CampaignRunner:
                 )
             else:
                 dispatch_kwargs = await self._campaign_dispatch_kwargs(
-                    run, sender.id, target.id, idempotency_key
+                    run, sender.id, target.id, idempotency_key,
+                    expected_session_fingerprint=session_fingerprint(sender),
                 )
                 sent = await content_sender(
                     account=sender,
@@ -3187,7 +3226,10 @@ class CampaignRunner:
             )
             if has_rich_content:
                 raise ConflictError("configured gateway does not support formatted media content")
-            await self._mark_campaign_dispatch(run, account.id, target.id, idempotency_key)
+            await self._mark_campaign_dispatch(
+                run, account.id, target.id, idempotency_key,
+                expected_session_fingerprint=session_fingerprint(account),
+            )
             return await self._gateway.send_message(
                 account=account,
                 target=target,
@@ -3222,7 +3264,8 @@ class CampaignRunner:
             message_limit=message_limit,
         )
         dispatch_kwargs = await self._campaign_dispatch_kwargs(
-            run, account.id, target.id, idempotency_key
+            run, account.id, target.id, idempotency_key,
+            expected_session_fingerprint=session_fingerprint(account),
         )
         return await sender(
             account=account,
@@ -3259,9 +3302,14 @@ class CampaignRunner:
         account_id: int,
         target_id: int,
         key: str,
+        *,
+        expected_session_fingerprint: str | None = None,
     ) -> dict:
         async def before_send() -> None:
-            await self._mark_campaign_dispatch(run, account_id, target_id, key)
+            await self._mark_campaign_dispatch(
+                run, account_id, target_id, key,
+                expected_session_fingerprint=expected_session_fingerprint,
+            )
 
         if getattr(self._gateway, "supports_campaign_dispatch_hook", False):
             return {"before_send": before_send}
@@ -3280,15 +3328,24 @@ class CampaignRunner:
         account_id: int,
         target_id: int,
         key: str,
+        *,
+        expected_session_fingerprint: str | None = None,
     ) -> None:
         """Persist the last cancellation check immediately before Telegram's send RPC."""
-        now = utc_now()
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            now = utc_now()
+            stored = await self._require_running_run(session, run.id, run.lease_token)
             account = await session.get(Account, account_id)
             try:
                 self._validate_sender(account, require_live_session=self._require_live_session())
             except ConflictError as exc:
                 raise PermanentGatewayError(str(exc), code="sender_unavailable") from exc
+            if (
+                expected_session_fingerprint is not None
+                and session_fingerprint(account) != expected_session_fingerprint
+            ):
+                raise RunCancelled("Сессия отправителя изменилась во время подготовки")
             resume_at = self._account_resume_at(account)
             if resume_at is not None and resume_at > now:
                 raise TemporaryGatewayError(
@@ -3299,6 +3356,13 @@ class CampaignRunner:
             campaign = await session.get(Campaign, run.campaign_id)
             if campaign is None or not campaign.enabled:
                 raise RunCancelled("Рассылка выключена до отправки")
+            if self._repeat_window_expired(stored) and (
+                campaign.mode == CampaignMode.BROADCAST
+                or self._dialogue_step_index(
+                    stored, len(self._dialogue_steps(stored, campaign)),
+                ) == 0
+            ):
+                raise RunCancelled("Срок активной рассылки истёк до отправки")
             target = await session.get(Target, target_id)
             try:
                 self._validate_config(campaign, target)
@@ -4818,7 +4882,7 @@ class CampaignRunner:
             raise ConflictError("campaign account is missing")
         if not account.ownership_confirmed:
             raise ConflictError("account ownership must be confirmed")
-        if account.status != AccountStatus.ACTIVE:
+        if account.status != AccountStatus.ACTIVE or account.operator_paused:
             raise ConflictError(
                 "аккаунт отправителя выключен или его сессия больше не действительна"
             )
@@ -6017,9 +6081,22 @@ class RunQueue:
             await session.refresh(run)
             return run
 
+    @staticmethod
+    async def _lock_run_control(session: AsyncSession, run_id: int) -> CampaignRun | None:
+        # Take SQLite's writer lock before reading a mutable task. Otherwise
+        # an operator can overwrite a claim/dispatch committed by a worker
+        # between the SELECT and the later ORM flush. Keep the timestamp intact.
+        await session.execute(
+            update(CampaignRun)
+            .where(CampaignRun.id == run_id)
+            .values(updated_at=CampaignRun.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        return await session.get(CampaignRun, run_id, populate_existing=True)
+
     async def cancel(self, run_id: int) -> CampaignRun:
         async with self._session_factory() as session:
-            run = await session.get(CampaignRun, run_id)
+            run = await self._lock_run_control(session, run_id)
             if run is None:
                 raise NotFoundError("run not found")
             if run.status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
@@ -6086,13 +6163,11 @@ class RunQueue:
     async def cancel_launch(self, anchor_run_id: int) -> int:
         """Cancel every pending task created by the same campaign launch."""
         async with self._session_factory() as session:
-            anchor = await session.get(CampaignRun, anchor_run_id)
+            anchor = await self._lock_run_control(session, anchor_run_id)
             if anchor is None:
                 raise NotFoundError("launch not found")
             launch_key = anchor.launch_key or anchor.request_key
-            launch_run_ids = list(
-                await session.scalars(select(CampaignRun.id).where(_launch_membership(anchor)))
-            )
+            launch_run_ids = select(CampaignRun.id).where(_launch_membership(anchor))
             runs = list(
                 await session.scalars(
                     select(CampaignRun).where(
@@ -6209,7 +6284,7 @@ class RunQueue:
             raise ConflictError("choose at least one launch setting to update")
 
         async with self._session_factory() as session:
-            anchor = await session.get(CampaignRun, anchor_run_id)
+            anchor = await self._lock_run_control(session, anchor_run_id)
             if anchor is None:
                 raise NotFoundError("launch not found")
             campaign = await session.get(Campaign, anchor.campaign_id)
@@ -6270,16 +6345,25 @@ class RunQueue:
                 if remaining_duration_seconds is not None and remaining_duration_seconds > 0
                 else None
             )
-            latest_success_by_target: dict[int, datetime] = {}
+
+            def timeline_key(run: CampaignRun) -> tuple[int, int | None]:
+                return (
+                    run.target_id,
+                    run.sender_account_id
+                    if run.sender_mode_snapshot == BroadcastSenderMode.INDEPENDENT else None,
+                )
+
+            latest_success: dict[tuple[int, int | None], datetime] = {}
             for run in runs:
                 if run.status != RunStatus.SUCCEEDED or run.finished_at is None:
                     continue
                 finished_at = ensure_utc(run.finished_at)
                 if finished_at is None:
                     continue
-                current = latest_success_by_target.get(run.target_id)
+                key = timeline_key(run)
+                current = latest_success.get(key)
                 if current is None or finished_at > current:
-                    latest_success_by_target[run.target_id] = finished_at
+                    latest_success[key] = finished_at
 
             pair_states: dict[tuple[int, int], TargetAccountState] = {}
             pair_account_ids = {
@@ -6289,8 +6373,15 @@ class RunQueue:
                 states = list(
                     await session.scalars(
                         select(TargetAccountState).where(
-                            TargetAccountState.target_id.in_({run.target_id for run in active}),
-                            TargetAccountState.account_id.in_(pair_account_ids),
+                            select(CampaignRun.id)
+                            .where(
+                                _launch_membership(anchor),
+                                CampaignRun.status.in_([RunStatus.QUEUED, RunStatus.RUNNING]),
+                                CampaignRun.cancel_requested.is_(False),
+                                CampaignRun.target_id == TargetAccountState.target_id,
+                                CampaignRun.sender_account_id == TargetAccountState.account_id,
+                            )
+                            .exists()
                         )
                     )
                 )
@@ -6303,6 +6394,8 @@ class RunQueue:
                         raise ConflictError(
                             "active text replacement is unavailable for a contact post"
                         )
+                    if any(item.kind == "video_note" for item in current_variant.media):
+                        raise ConflictError("к видеокружку нельзя добавить подпись")
                     run.primary_text_snapshot = primary_text
                     run.primary_html_snapshot = None
                     if run.content_variants_snapshot_json is not None:
@@ -6333,7 +6426,7 @@ class RunQueue:
                     continue
                 deadline = ensure_utc(run.repeat_until)
                 if no_timer_interval_seconds is not None and run.cycle_index > 0:
-                    previous = latest_success_by_target.get(run.target_id)
+                    previous = latest_success.get(timeline_key(run))
                     if previous is not None:
                         scheduled_for = previous + timedelta(seconds=no_timer_interval_seconds)
                         if run.sender_account_id is not None:
@@ -6377,7 +6470,7 @@ class RunQueue:
     async def retry_failed_launch(self, anchor_run_id: int) -> int:
         """Requeue only failed tasks while preserving their Telegram idempotency keys."""
         async with self._session_factory() as session:
-            anchor = await session.get(CampaignRun, anchor_run_id)
+            anchor = await self._lock_run_control(session, anchor_run_id)
             if anchor is None:
                 raise NotFoundError("launch not found")
             launch_key = anchor.launch_key or anchor.request_key
@@ -6451,6 +6544,7 @@ class RunQueue:
         """
 
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
             runs = list(
                 await session.scalars(
                     select(CampaignRun).where(
@@ -6479,7 +6573,10 @@ class RunQueue:
 
             cancelled_reactions = await session.execute(
                 update(ReactionTask)
-                .where(ReactionTask.status == ReactionTaskStatus.QUEUED)
+                .where(
+                    ReactionTask.run_id.is_not(None),
+                    ReactionTask.status == ReactionTaskStatus.QUEUED,
+                )
                 .values(
                     status=ReactionTaskStatus.CANCELLED,
                     cancel_requested=True,
@@ -6494,7 +6591,10 @@ class RunQueue:
             cancelled_reaction_count = int(cancelled_reactions.rowcount or 0)
             running_reactions = await session.execute(
                 update(ReactionTask)
-                .where(ReactionTask.status == ReactionTaskStatus.RUNNING)
+                .where(
+                    ReactionTask.run_id.is_not(None),
+                    ReactionTask.status == ReactionTaskStatus.RUNNING,
+                )
                 .values(
                     cancel_requested=True,
                     error="campaign delivery stop requested while reaction is running",
@@ -6534,6 +6634,7 @@ class RunQueue:
         """
 
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
             runs = list(
                 await session.scalars(
                     select(CampaignRun).where(
@@ -6646,19 +6747,26 @@ class RunQueue:
                     )
                 )
             )
-            direct_launch_ids = [int(launch.id) for launch in direct_launches]
-            direct_queued_subscriber_ids: list[int] = []
+            direct_launch_ids = select(DirectLaunch.id).where(
+                DirectLaunch.status.in_([DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING])
+            )
             direct_message_tasks = 0
-            if direct_launch_ids:
-                direct_queued_subscriber_ids = [
-                    int(subscriber_id)
-                    for subscriber_id in await session.scalars(
-                        select(DirectMessageTask.subscriber_id).where(
-                            DirectMessageTask.launch_id.in_(direct_launch_ids),
-                            DirectMessageTask.status == DirectMessageTaskStatus.QUEUED,
-                        )
+            if direct_launches:
+                direct_queued_subscriber_ids = select(DirectMessageTask.subscriber_id).where(
+                    DirectMessageTask.launch_id.in_(direct_launch_ids),
+                    DirectMessageTask.status == DirectMessageTaskStatus.QUEUED,
+                )
+                # Release only queued recipients before changing their task
+                # status. A subquery keeps the stop independent of batch size
+                # and preserves reservations of in-flight/uncertain tasks.
+                await session.execute(
+                    update(Subscriber)
+                    .where(
+                        Subscriber.id.in_(direct_queued_subscriber_ids),
+                        Subscriber.reserved_direct_launch_id.in_(direct_launch_ids),
                     )
-                ]
+                    .values(reserved_direct_launch_id=None, updated_at=now)
+                )
                 cancelled_direct_messages = await session.execute(
                     update(DirectMessageTask)
                     .where(
@@ -6677,15 +6785,6 @@ class RunQueue:
                     )
                 )
                 direct_message_tasks = int(cancelled_direct_messages.rowcount or 0)
-                if direct_queued_subscriber_ids:
-                    await session.execute(
-                        update(Subscriber)
-                        .where(
-                            Subscriber.id.in_(direct_queued_subscriber_ids),
-                            Subscriber.reserved_direct_launch_id.in_(direct_launch_ids),
-                        )
-                        .values(reserved_direct_launch_id=None, updated_at=now)
-                    )
                 running_direct_launch_ids = {
                     int(launch_id)
                     for launch_id in await session.scalars(
@@ -6713,19 +6812,25 @@ class RunQueue:
                     )
                 )
             )
-            invite_launch_ids = [int(launch.id) for launch in invite_launches]
-            invite_queued_subscriber_ids: list[int] = []
+            invite_launch_ids = select(SubscriberInviteLaunch.id).where(
+                SubscriberInviteLaunch.status.in_(
+                    [DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING]
+                )
+            )
             subscriber_invite_tasks = 0
-            if invite_launch_ids:
-                invite_queued_subscriber_ids = [
-                    int(subscriber_id)
-                    for subscriber_id in await session.scalars(
-                        select(SubscriberInviteTask.subscriber_id).where(
-                            SubscriberInviteTask.launch_id.in_(invite_launch_ids),
-                            SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
-                        )
+            if invite_launches:
+                invite_queued_subscriber_ids = select(SubscriberInviteTask.subscriber_id).where(
+                    SubscriberInviteTask.launch_id.in_(invite_launch_ids),
+                    SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+                )
+                await session.execute(
+                    update(Subscriber)
+                    .where(
+                        Subscriber.id.in_(invite_queued_subscriber_ids),
+                        Subscriber.reserved_invite_launch_id.in_(invite_launch_ids),
                     )
-                ]
+                    .values(reserved_invite_launch_id=None, updated_at=now)
+                )
                 cancelled_invites = await session.execute(
                     update(SubscriberInviteTask)
                     .where(
@@ -6744,15 +6849,6 @@ class RunQueue:
                     )
                 )
                 subscriber_invite_tasks = int(cancelled_invites.rowcount or 0)
-                if invite_queued_subscriber_ids:
-                    await session.execute(
-                        update(Subscriber)
-                        .where(
-                            Subscriber.id.in_(invite_queued_subscriber_ids),
-                            Subscriber.reserved_invite_launch_id.in_(invite_launch_ids),
-                        )
-                        .values(reserved_invite_launch_id=None, updated_at=now)
-                    )
                 running_invite_launch_ids = {
                     int(launch_id)
                     for launch_id in await session.scalars(
@@ -6771,6 +6867,45 @@ class RunQueue:
                         launch.status = DirectLaunchStatus.CANCELLED
                         launch.finished_at = now
 
+            paused_story_tagging_campaigns = await session.execute(
+                update(StoryTaggingCampaign)
+                .where(StoryTaggingCampaign.status == StoryCampaignStatus.ACTIVE)
+                .values(status=StoryCampaignStatus.PAUSED, updated_at=now)
+            )
+            cancelled_story_tagging_tasks = await session.execute(
+                update(StoryTaggingTask)
+                .where(StoryTaggingTask.status == StoryTaskStatus.QUEUED)
+                .values(
+                    status=StoryTaskStatus.CANCELLED,
+                    error="global stop requested",
+                    error_code="global_stop",
+                    finished_at=now,
+                    updated_at=now,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_until=None,
+                )
+            )
+            paused_story_viewer_campaigns = await session.execute(
+                update(StoryViewerCampaign)
+                .where(StoryViewerCampaign.status == StoryViewerCampaignStatus.ACTIVE)
+                .values(status=StoryViewerCampaignStatus.PAUSED, updated_at=now)
+            )
+            cancelled_story_viewer_tasks = await session.execute(
+                update(StoryViewerTask)
+                .where(StoryViewerTask.status == StoryViewerTaskStatus.QUEUED)
+                .values(
+                    status=StoryViewerTaskStatus.CANCELLED,
+                    error="global stop requested",
+                    error_code="global_stop",
+                    finished_at=now,
+                    updated_at=now,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_until=None,
+                )
+            )
+
             campaign_count = len(runs)
             reaction_count = int(cancelled_reactions.rowcount or 0) + int(
                 running_reactions.rowcount or 0
@@ -6783,6 +6918,10 @@ class RunQueue:
             participant_count = int(cancelled_participant_reactions.rowcount or 0) + int(
                 running_participant_reactions.rowcount or 0
             )
+            story_tagging_campaign_count = int(paused_story_tagging_campaigns.rowcount or 0)
+            story_tagging_task_count = int(cancelled_story_tagging_tasks.rowcount or 0)
+            story_viewer_campaign_count = int(paused_story_viewer_campaigns.rowcount or 0)
+            story_viewer_task_count = int(cancelled_story_viewer_tasks.rowcount or 0)
             summary = GlobalStopSummary(
                 campaign_runs=campaign_count,
                 campaign_reactions=reaction_count,
@@ -6794,6 +6933,10 @@ class RunQueue:
                 direct_message_tasks=direct_message_tasks,
                 subscriber_invite_launches=len(invite_launches),
                 subscriber_invite_tasks=subscriber_invite_tasks,
+                story_tagging_campaigns=story_tagging_campaign_count,
+                story_tagging_tasks=story_tagging_task_count,
+                story_viewer_campaigns=story_viewer_campaign_count,
+                story_viewer_tasks=story_viewer_task_count,
             )
             if summary.task_count or summary.rule_count or summary.launch_count:
                 add_audit_event(
@@ -6812,6 +6955,10 @@ class RunQueue:
                         "direct_message_tasks": summary.direct_message_tasks,
                         "subscriber_invite_launches": summary.subscriber_invite_launches,
                         "subscriber_invite_tasks": summary.subscriber_invite_tasks,
+                        "story_tagging_campaigns": summary.story_tagging_campaigns,
+                        "story_tagging_tasks": summary.story_tagging_tasks,
+                        "story_viewer_campaigns": summary.story_viewer_campaigns,
+                        "story_viewer_tasks": summary.story_viewer_tasks,
                     },
                 )
                 await session.commit()
@@ -7050,9 +7197,13 @@ class QueueWorker:
         except GatewayError as exc:
             message = safe_error_message(exc)
             if exc.retryable:
-                logger.warning("Campaign run %s temporary gateway error: %s", run.id, message)
+                logger.warning(
+                    "Campaign run %s temporary gateway error [%s]: %s", run.id, exc.code, message
+                )
             else:
-                logger.error("Campaign run %s permanent gateway error: %s", run.id, message)
+                logger.error(
+                    "Campaign run %s permanent gateway error [%s]: %s", run.id, exc.code, message
+                )
             return await self._mark_error(
                 run.id,
                 lease_token,
@@ -7071,6 +7222,10 @@ class QueueWorker:
                 error_code=str(getattr(exc, "code", None) or "preflight_failed"),
             )
         except Exception as exc:
+            if isinstance(exc, OperationalError) and is_transient_sqlite_lock(exc):
+                # Leave the durable lease and dispatch marker for the normal
+                # recovery path, which fences attempts that reached Telegram.
+                raise
             logger.exception("Campaign run %s step failed", run.id)
             return await self._mark_error(
                 run.id,
@@ -7150,10 +7305,14 @@ class QueueWorker:
                 try:
                     renewed = await self._queue.heartbeat(run_id, self._worker_id, lease_token)
                 except Exception:
+                    if stop_event.is_set():
+                        return
                     logger.exception("Heartbeat failed for campaign run %s", run_id)
                     self._signal_lost_lease(lost_event, owner_task)
                     return
                 if not renewed:
+                    if stop_event.is_set():
+                        return
                     logger.warning("Heartbeat lost for campaign run %s", run_id)
                     self._signal_lost_lease(lost_event, owner_task)
                     return

@@ -12,12 +12,12 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,10 +25,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from proxima_traffic.blacklist_import import subscriber_blacklisted_condition, user_is_blacklisted
 from proxima_traffic.config import Settings
 from proxima_traffic.db import is_transient_sqlite_lock
+from proxima_traffic.direct_actions import account_has_spambot_restriction
 from proxima_traffic.direct_messages import (
     DIRECT_MESSAGE_MAX_RECIPIENTS,
     IMPORT_BATCH_SIZE,
     DirectMessageService,
+    _parameter_batches,
 )
 from proxima_traffic.failure_policy import (
     ACCOUNT_FATAL_CODES,
@@ -48,6 +50,9 @@ from proxima_traffic.models import (
     Account,
     DirectLaunchStatus,
     DirectMessageTaskStatus,
+    ProxyAssignment,
+    ProxyEndpoint,
+    ProxyStatus,
     Subscriber,
     SubscriberInviteAccountRoute,
     SubscriberInviteCampaign,
@@ -59,9 +64,11 @@ from proxima_traffic.models import (
     SubscriberListMember,
     SubscriberListStatus,
     SubscriberSegment,
+    SubscriberStats,
     ensure_utc,
     utc_now,
 )
+from proxima_traffic.proxies import ProxyService
 from proxima_traffic.recipient_reports import (
     RecipientReportFilter,
     RecipientReportKind,
@@ -229,12 +236,14 @@ class SubscriberInviteService:
         settings: Settings,
         *,
         worker_id: str,
+        proxy_service: ProxyService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._gateway = gateway
         self._runner = runner
         self._settings = settings
         self._worker_id = worker_id
+        self._proxy_service = proxy_service
         self._stop_event = asyncio.Event()
         self._running = False
 
@@ -395,6 +404,10 @@ class SubscriberInviteService:
                 CampaignRunner._validate_sender(
                     account, require_live_session=not self._settings.dry_run
                 )
+                if not self._settings.dry_run and account_has_spambot_restriction(account):
+                    raise ConflictError(
+                        f"аккаунт «{account.label}» ограничен по данным @SpamBot"
+                    )
             campaign = SubscriberInviteCampaign(
                 name=normalized_name,
                 subscriber_list_id=subscriber_list_id,
@@ -422,10 +435,18 @@ class SubscriberInviteService:
         page = max(0, page)
         page_size = max(1, min(50, page_size))
         async with self._session_factory() as session:
-            total = int(await session.scalar(select(func.count(SubscriberInviteCampaign.id))) or 0)
+            total = int(
+                await session.scalar(
+                    select(func.count(SubscriberInviteCampaign.id)).where(
+                        SubscriberInviteCampaign.enabled.is_(True)
+                    )
+                )
+                or 0
+            )
             items = list(
                 await session.scalars(
                     select(SubscriberInviteCampaign)
+                    .where(SubscriberInviteCampaign.enabled.is_(True))
                     .order_by(
                         SubscriberInviteCampaign.created_at.desc(),
                         SubscriberInviteCampaign.id.desc(),
@@ -435,6 +456,40 @@ class SubscriberInviteService:
                 )
             )
             return items, total
+
+    async def delete_campaign(self, campaign_id: int) -> str:
+        """Delete an unused invite campaign or archive one with historical launches."""
+        async with self._session_factory() as session:
+            campaign = await session.get(SubscriberInviteCampaign, campaign_id)
+            if campaign is None:
+                raise NotFoundError("приглашение не найдено")
+            active_launch = await session.scalar(
+                select(SubscriberInviteLaunch.id)
+                .where(
+                    SubscriberInviteLaunch.campaign_id == campaign_id,
+                    SubscriberInviteLaunch.status.in_(
+                        (DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING)
+                    ),
+                )
+                .limit(1)
+            )
+            if active_launch is not None:
+                raise ConflictError(
+                    f"сначала остановите активный запуск приглашений #{active_launch}"
+                )
+            has_launches = await session.scalar(
+                select(SubscriberInviteLaunch.id)
+                .where(SubscriberInviteLaunch.campaign_id == campaign_id)
+                .limit(1)
+            )
+            if has_launches is not None:
+                campaign.enabled = False
+                campaign.updated_at = utc_now()
+                await session.commit()
+                return "archived"
+            await session.delete(campaign)
+            await session.commit()
+            return "deleted"
 
     async def get_campaign_view(self, campaign_id: int) -> SubscriberInviteCampaignView:
         async with self._session_factory() as session:
@@ -468,13 +523,134 @@ class SubscriberInviteService:
                 reserved_count=reserved,
             )
 
+    async def _recent_and_reserved_counts(
+        self,
+        session: AsyncSession,
+        campaign: SubscriberInviteCampaign,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[int, int, int]:
+        """Compute exact (recent, reserved, recent_or_reserved) using indexed active sets."""
+        current_now = now or utc_now()
+        cooldown_before = current_now - timedelta(days=campaign.contact_cooldown_days)
+        uncertain_delivery_before = current_now - timedelta(
+            days=max(1, campaign.contact_cooldown_days)
+        )
+        candidate_ids: set[int] = set(
+            int(value)
+            for value in await session.scalars(
+                select(Subscriber.id).where(Subscriber.reserved_invite_launch_id.is_not(None))
+            )
+        )
+        if campaign.contact_cooldown_days > 0:
+            candidate_ids.update(
+                int(value)
+                for value in await session.scalars(
+                    select(Subscriber.id).where(
+                        Subscriber.last_invite_attempt_at.is_not(None),
+                        Subscriber.last_invite_attempt_at > cooldown_before,
+                    )
+                )
+            )
+        candidate_ids.update(
+            int(value)
+            for value in await session.scalars(
+                select(Subscriber.id).where(
+                    Subscriber.last_invited_target_ref == "delivery_unconfirmed",
+                    or_(
+                        Subscriber.last_invite_attempt_at.is_(None),
+                        Subscriber.last_invite_attempt_at > uncertain_delivery_before,
+                    ),
+                )
+            )
+        )
+        if not candidate_ids:
+            return (0, 0, 0)
+        base = [
+            SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id,
+            Subscriber.do_not_contact.is_(False),
+            self._segment_condition(campaign.segment),
+            ~subscriber_blacklisted_condition(),
+        ]
+        uncertain_delivery = and_(
+            Subscriber.last_invited_target_ref.is_not(None),
+            Subscriber.last_invited_target_ref == "delivery_unconfirmed",
+            or_(
+                Subscriber.last_invite_attempt_at.is_(None),
+                Subscriber.last_invite_attempt_at > uncertain_delivery_before,
+            ),
+        )
+        recent_condition = or_(
+            (
+                Subscriber.last_invite_attempt_at.is_not(None)
+                & (Subscriber.last_invite_attempt_at > cooldown_before)
+                if campaign.contact_cooldown_days > 0
+                else Subscriber.id.is_(None)
+            ),
+            uncertain_delivery,
+        )
+        reserved_condition = Subscriber.reserved_invite_launch_id.is_not(None)
+        if len(candidate_ids) <= 20_000:
+            recent = 0
+            reserved = 0
+            recent_or_reserved = 0
+            for batch in _parameter_batches(candidate_ids):
+                row = (
+                    await session.execute(
+                        select(
+                            func.sum(case((recent_condition, 1), else_=0)),
+                            func.sum(case((reserved_condition, 1), else_=0)),
+                            func.sum(case((or_(recent_condition, reserved_condition), 1), else_=0)),
+                        )
+                        .join(
+                            SubscriberListMember,
+                            SubscriberListMember.subscriber_id == Subscriber.id,
+                        )
+                        .where(Subscriber.id.in_(batch), *base)
+                    )
+                ).one()
+                recent += int(row[0] or 0)
+                reserved += int(row[1] or 0)
+                recent_or_reserved += int(row[2] or 0)
+            return (recent, reserved, recent_or_reserved)
+        row = (
+            await session.execute(
+                select(
+                    func.sum(case((recent_condition, 1), else_=0)),
+                    func.sum(case((reserved_condition, 1), else_=0)),
+                    func.sum(case((or_(recent_condition, reserved_condition), 1), else_=0)),
+                )
+                .join(SubscriberListMember, SubscriberListMember.subscriber_id == Subscriber.id)
+                .where(*base, or_(recent_condition, reserved_condition))
+            )
+        ).one()
+        return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0))
+
     async def _eligibility_counts(
         self,
         session: AsyncSession,
         campaign: SubscriberInviteCampaign,
     ) -> tuple[int, int, int]:
-        cooldown_before = utc_now() - timedelta(days=campaign.contact_cooldown_days)
-        uncertain_delivery_before = utc_now() - timedelta(
+        now = utc_now()
+        list_count = int(
+            await session.scalar(
+                select(func.count())
+                .select_from(SubscriberListMember)
+                .where(SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id)
+            )
+            or 0
+        )
+        if list_count > 50_000:
+            fast = await self._eligibility_counts_fast(
+                session,
+                campaign,
+                list_count=list_count,
+                now=now,
+            )
+            if fast is not None:
+                return fast
+        cooldown_before = now - timedelta(days=campaign.contact_cooldown_days)
+        uncertain_delivery_before = now - timedelta(
             days=max(1, campaign.contact_cooldown_days)
         )
         base = [
@@ -518,19 +694,220 @@ class SubscriberInviteService:
         ).one()
         return tuple(int(value or 0) for value in row)  # type: ignore[return-value]
 
+    async def _eligibility_counts_fast(
+        self,
+        session: AsyncSession,
+        campaign: SubscriberInviteCampaign,
+        *,
+        list_count: int,
+        now: datetime,
+    ) -> tuple[int, int, int] | None:
+        """Exact invite eligibility counts for 1M+ bases via indexed exclusions."""
+        stats = await session.get(SubscriberStats, 1)
+        if stats is None or int(stats.subscriber_count) != list_count:
+            return None
+        excluded_ids: set[int] = set()
+        for raw_sql in (
+            "SELECT s.id FROM mention_blacklist_entries b "
+            "CROSS JOIN subscribers s ON s.telegram_user_id = b.telegram_user_id",
+            "SELECT s.id FROM mention_blacklist_usernames bu "
+            "CROSS JOIN subscribers s ON s.username = bu.username",
+            "SELECT id FROM subscribers WHERE is_premium IN (0, 1) AND do_not_contact = 1",
+            "SELECT id FROM subscribers WHERE is_premium IS NULL AND do_not_contact = 1",
+        ):
+            excluded_ids.update(int(value) for value in await session.scalars(text(raw_sql)))
+            if len(excluded_ids) > 50_000:
+                return None
+        segment_cond = self._segment_condition(campaign.segment)
+        if campaign.segment == SubscriberSegment.ALL:
+            segment_total = list_count
+        elif campaign.segment == SubscriberSegment.PREMIUM:
+            segment_total = int(stats.premium_count)
+        else:
+            null_premium = int(
+                await session.scalar(
+                    select(func.count(Subscriber.id)).where(Subscriber.is_premium.is_(None))
+                )
+                or 0
+            )
+            segment_total = max(0, list_count - int(stats.premium_count) - null_premium)
+        excluded_base = 0
+        for batch in _parameter_batches(excluded_ids):
+            excluded_base += int(
+                await session.scalar(
+                    select(func.count(Subscriber.id))
+                    .join(
+                        SubscriberListMember,
+                        SubscriberListMember.subscriber_id == Subscriber.id,
+                    )
+                    .where(
+                        Subscriber.id.in_(batch),
+                        SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id,
+                        segment_cond,
+                    )
+                )
+                or 0
+            )
+        base_total = max(0, segment_total - excluded_base)
+        recent, reserved, recent_or_reserved = await self._recent_and_reserved_counts(
+            session, campaign, now=now
+        )
+        eligible = max(0, base_total - recent_or_reserved)
+        return (eligible, recent, reserved)
+
+    @staticmethod
+    async def _select_candidate_batch(
+        session: AsyncSession,
+        *,
+        conditions: list[object],
+        limit: int,
+    ) -> list[int]:
+        """Prioritize @username and never-invited subscribers without temp B-trees."""
+        if limit <= 0:
+            return []
+        selected: list[int] = []
+        seen: set[int] = set()
+        has_username = and_(Subscriber.username.is_not(None), Subscriber.username != "")
+        no_username = or_(Subscriber.username.is_(None), Subscriber.username == "")
+        phases: tuple[tuple[tuple[object, ...], tuple[object, ...]], ...] = (
+            (
+                (has_username, Subscriber.last_invite_attempt_at.is_(None)),
+                (SubscriberListMember.subscriber_id.asc(),),
+            ),
+            (
+                (has_username, Subscriber.last_invite_attempt_at.is_not(None)),
+                (Subscriber.last_invite_attempt_at.asc(), Subscriber.id.asc()),
+            ),
+            (
+                (no_username, Subscriber.last_invite_attempt_at.is_(None)),
+                (SubscriberListMember.subscriber_id.asc(),),
+            ),
+            (
+                (no_username, Subscriber.last_invite_attempt_at.is_not(None)),
+                (Subscriber.last_invite_attempt_at.asc(), Subscriber.id.asc()),
+            ),
+        )
+        for extra_filters, order_clauses in phases:
+            remaining = limit - len(selected)
+            if remaining <= 0:
+                break
+            rows = list(
+                await session.scalars(
+                    select(Subscriber.id)
+                    .join(
+                        SubscriberListMember,
+                        SubscriberListMember.subscriber_id == Subscriber.id,
+                    )
+                    .where(*conditions, *extra_filters)
+                    .order_by(*order_clauses)
+                    .limit(remaining)
+                )
+            )
+            for value in rows:
+                subscriber_id = int(value)
+                if subscriber_id not in seen:
+                    seen.add(subscriber_id)
+                    selected.append(subscriber_id)
+        return selected
+
+    async def _healthy_proxy_account_ids(
+        self,
+        session: AsyncSession,
+        account_ids: Sequence[int],
+    ) -> set[int]:
+        normalized_ids = tuple(dict.fromkeys(int(value) for value in account_ids if int(value) > 0))
+        if not normalized_ids:
+            return set()
+        if self._settings.dry_run or not self._settings.account_require_proxy:
+            return set(normalized_ids)
+        assignment_keys = tuple(f"account:{account_id}" for account_id in normalized_ids)
+        healthy_keys = set(
+            await session.scalars(
+                select(ProxyAssignment.assignment_key)
+                .join(ProxyEndpoint, ProxyEndpoint.id == ProxyAssignment.proxy_id)
+                .where(
+                    ProxyAssignment.assignment_key.in_(assignment_keys),
+                    ProxyEndpoint.enabled.is_(True),
+                    ProxyEndpoint.status == ProxyStatus.HEALTHY,
+                )
+            )
+        )
+        return {
+            account_id for account_id in normalized_ids if f"account:{account_id}" in healthy_keys
+        }
+
+    async def _refresh_live_proxy_routes_for_accounts(self, account_ids: Sequence[int]) -> None:
+        if (
+            self._settings.dry_run
+            or not self._settings.account_require_proxy
+            or self._proxy_service is None
+        ):
+            return
+        normalized_ids = tuple(dict.fromkeys(int(value) for value in account_ids if int(value) > 0))
+        if not normalized_ids:
+            return
+        semaphore = asyncio.Semaphore(6)
+
+        async def ensure_route(account_id: int) -> object:
+            async with semaphore:
+                return await self._proxy_service.ensure_account_route(
+                    account_id,
+                    actor="subscriber-invite-route-recovery",
+                )
+
+        results = await asyncio.gather(
+            *(ensure_route(account_id) for account_id in normalized_ids),
+            return_exceptions=True,
+        )
+        for account_id, result in zip(normalized_ids, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Could not recover proxy route for invite admin %s: %s",
+                    account_id,
+                    result,
+                )
+
     async def launch_campaign(
         self,
         campaign_id: int,
         *,
         consent_confirmed: bool,
+        request_key: str | None = None,
         on_preflight_progress: InvitePreflightProgress | None = None,
     ) -> SubscriberInviteLaunch:
         if not consent_confirmed:
             raise ConflictError("нужно подтвердить согласие людей и права на выбранный канал")
+        if request_key is not None and not 1 <= len(request_key) <= 100:
+            raise ConflictError("некорректный ключ подтверждения запуска")
+        if request_key:
+            async with self._session_factory() as session:
+                existing = await session.scalar(
+                    select(SubscriberInviteLaunch).where(
+                        SubscriberInviteLaunch.request_key == request_key
+                    )
+                )
+                if existing is not None:
+                    if existing.campaign_id != campaign_id:
+                        raise ConflictError("подтверждение относится к другому приглашению")
+                    return existing
         async with self._session_factory() as session:
             campaign = await session.get(SubscriberInviteCampaign, campaign_id)
             if campaign is None or not campaign.enabled:
                 raise ConflictError("приглашение недоступно")
+            active_launch = await session.scalar(
+                select(SubscriberInviteLaunch.id)
+                .where(
+                    SubscriberInviteLaunch.campaign_id == campaign_id,
+                    SubscriberInviteLaunch.status.in_(
+                        (DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING)
+                    ),
+                )
+                .limit(1)
+            )
+            if active_launch is not None:
+                raise ConflictError(
+                    f"у этого приглашения уже есть активный запуск #{active_launch}"
+                )
             subscriber_list = await session.get(SubscriberList, campaign.subscriber_list_id)
             if subscriber_list is None or subscriber_list.status != SubscriberListStatus.READY:
                 raise ConflictError("база подписчиков не готова")
@@ -555,6 +932,11 @@ class SubscriberInviteService:
         assert isinstance(campaign, SubscriberInviteCampaign)
         accounts = snapshot["accounts"]
         assert isinstance(accounts, list)
+        await self._refresh_live_proxy_routes_for_accounts(configured_ids)
+        async with self._session_factory() as session:
+            healthy_proxy_account_ids = await self._healthy_proxy_account_ids(
+                session, configured_ids
+            )
 
         async def check_account(
             account: Account,
@@ -563,6 +945,10 @@ class SubscriberInviteService:
                 CampaignRunner._validate_sender(
                     account, require_live_session=not self._settings.dry_run
                 )
+                if not self._settings.dry_run and account_has_spambot_restriction(account):
+                    return account, None, failure_label("account_restricted")
+                if int(account.id) not in healthy_proxy_account_ids:
+                    return account, None, failure_label("proxy_unavailable")
                 preflight = await self._gateway.preflight_subscriber_invite(
                     account=account,
                     destination_ref=campaign.destination_ref,
@@ -649,6 +1035,35 @@ class SubscriberInviteService:
         verified_ref = campaign.destination_ref
         verified_list_id = campaign.subscriber_list_id
         async with self._session_factory() as session:
+            await session.execute(
+                update(SubscriberInviteCampaign)
+                .where(SubscriberInviteCampaign.id == campaign_id)
+                .values(updated_at=SubscriberInviteCampaign.updated_at)
+            )
+            if request_key:
+                existing = await session.scalar(
+                    select(SubscriberInviteLaunch).where(
+                        SubscriberInviteLaunch.request_key == request_key
+                    )
+                )
+                if existing is not None:
+                    if existing.campaign_id != campaign_id:
+                        raise ConflictError("подтверждение относится к другому приглашению")
+                    return existing
+            active_launch = await session.scalar(
+                select(SubscriberInviteLaunch.id)
+                .where(
+                    SubscriberInviteLaunch.campaign_id == campaign_id,
+                    SubscriberInviteLaunch.status.in_(
+                        (DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING)
+                    ),
+                )
+                .limit(1)
+            )
+            if active_launch is not None:
+                raise ConflictError(
+                    f"у этого приглашения уже есть активный запуск #{active_launch}"
+                )
             campaign = await session.get(SubscriberInviteCampaign, campaign_id)
             if campaign is None or not campaign.enabled:
                 raise ConflictError("приглашение недоступно")
@@ -694,15 +1109,17 @@ class SubscriberInviteService:
                         Subscriber.last_invite_attempt_at <= cooldown_before,
                     )
                 )
-            _, recent, reserved = await self._eligibility_counts(session, campaign)
-            if not await session.scalar(
-                select(Subscriber.id)
-                .join(SubscriberListMember, SubscriberListMember.subscriber_id == Subscriber.id)
-                .where(*conditions)
-                .limit(1)
+            recent, reserved, _ = await self._recent_and_reserved_counts(
+                session, campaign, now=now
+            )
+            if not await self._select_candidate_batch(
+                session,
+                conditions=conditions,
+                limit=1,
             ):
                 raise ConflictError("в выбранном сегменте нет доступных людей для приглашения")
             launch = SubscriberInviteLaunch(
+                request_key=request_key,
                 campaign_id=campaign.id,
                 subscriber_list_id=campaign.subscriber_list_id,
                 status=DirectLaunchStatus.QUEUED,
@@ -728,21 +1145,10 @@ class SubscriberInviteService:
             claimed_ids: list[int] = []
             misses = 0
             while len(claimed_ids) < campaign.recipient_limit:
-                candidates = list(
-                    await session.scalars(
-                        select(Subscriber.id)
-                        .join(
-                            SubscriberListMember,
-                            SubscriberListMember.subscriber_id == Subscriber.id,
-                        )
-                        .where(*conditions)
-                        .order_by(
-                            case((Subscriber.last_invite_attempt_at.is_(None), 0), else_=1),
-                            Subscriber.last_invite_attempt_at,
-                            Subscriber.id,
-                        )
-                        .limit(min(IMPORT_BATCH_SIZE, campaign.recipient_limit - len(claimed_ids)))
-                    )
+                candidates = await self._select_candidate_batch(
+                    session,
+                    conditions=conditions,
+                    limit=min(IMPORT_BATCH_SIZE, campaign.recipient_limit - len(claimed_ids)),
                 )
                 if not candidates:
                     break
@@ -758,7 +1164,10 @@ class SubscriberInviteService:
                     )
                 )
                 if claimed:
-                    claimed_ids.extend(int(item) for item in claimed)
+                    claimed_set = {int(item) for item in claimed}
+                    claimed_ids.extend(
+                        int(value) for value in candidates if value in claimed_set
+                    )
                     misses = 0
                 else:
                     misses += 1
@@ -1100,18 +1509,28 @@ class SubscriberInviteService:
     async def cancel_launch(self, launch_id: int) -> int:
         now = utc_now()
         async with self._session_factory() as session:
+            await session.execute(
+                update(SubscriberInviteLaunch)
+                .where(SubscriberInviteLaunch.id == launch_id)
+                .values(updated_at=SubscriberInviteLaunch.updated_at)
+            )
             launch = await session.get(SubscriberInviteLaunch, launch_id)
             if launch is None:
                 raise NotFoundError("запуск приглашений не найден")
+            if launch.status not in {DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING}:
+                return 0
             launch.cancel_requested = True
-            queued_subscriber_ids = tuple(
-                int(value)
-                for value in await session.scalars(
-                    select(SubscriberInviteTask.subscriber_id).where(
-                        SubscriberInviteTask.launch_id == launch_id,
-                        SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
-                    )
+            queued_subscriber_ids = select(SubscriberInviteTask.subscriber_id).where(
+                SubscriberInviteTask.launch_id == launch_id,
+                SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+            )
+            await session.execute(
+                update(Subscriber)
+                .where(
+                    Subscriber.id.in_(queued_subscriber_ids),
+                    Subscriber.reserved_invite_launch_id == launch_id,
                 )
+                .values(reserved_invite_launch_id=None, updated_at=now)
             )
             cancelled = await session.execute(
                 update(SubscriberInviteTask)
@@ -1127,15 +1546,6 @@ class SubscriberInviteService:
                     updated_at=now,
                 )
             )
-            if queued_subscriber_ids:
-                await session.execute(
-                    update(Subscriber)
-                    .where(
-                        Subscriber.id.in_(queued_subscriber_ids),
-                        Subscriber.reserved_invite_launch_id == launch_id,
-                    )
-                    .values(reserved_invite_launch_id=None, updated_at=now)
-                )
             running = int(
                 await session.scalar(
                     select(func.count(SubscriberInviteTask.id)).where(
@@ -1172,6 +1582,12 @@ class SubscriberInviteService:
                 return await self._process_claimed(task.id, token)
         except TimeoutError:
             return await self._handle_interrupted_task(task.id, token, "step_timeout")
+        except OperationalError as exc:
+            if is_transient_sqlite_lock(exc):
+                logger.warning("Subscriber invite task %s waits for a busy SQLite writer", task.id)
+                raise
+            logger.exception("Subscriber invite task %s failed on database error", task.id)
+            return await self._handle_interrupted_task(task.id, token, "unhandled_execution_error")
         except Exception:  # noqa: BLE001 - worker must not die on one record
             logger.exception("Subscriber invite task %s failed unexpectedly", task.id)
             return await self._handle_interrupted_task(task.id, token, "unhandled_execution_error")
@@ -1370,9 +1786,23 @@ class SubscriberInviteService:
                     started_at=func.coalesce(SubscriberInviteTask.started_at, now),
                     updated_at=now,
                 )
-                .returning(SubscriberInviteTask.id)
+                .returning(SubscriberInviteTask.id, SubscriberInviteTask.launch_id)
             )
-            task_id = claimed.scalar_one_or_none()
+            claimed_row = claimed.one_or_none()
+            task_id = int(claimed_row.id) if claimed_row is not None else None
+            if claimed_row is not None:
+                await session.execute(
+                    update(SubscriberInviteLaunch)
+                    .where(
+                        SubscriberInviteLaunch.id == int(claimed_row.launch_id),
+                        SubscriberInviteLaunch.status == DirectLaunchStatus.QUEUED,
+                    )
+                    .values(
+                        status=DirectLaunchStatus.RUNNING,
+                        started_at=func.coalesce(SubscriberInviteLaunch.started_at, now),
+                        updated_at=now,
+                    )
+                )
             if task_id is None:
                 # A result may have committed before a later summary update
                 # failed. Repair completed batches without replaying their RPCs.
@@ -1506,15 +1936,25 @@ class SubscriberInviteService:
                 )
             }
 
+        await self._refresh_live_proxy_routes_for_accounts(account_ids)
+        async with self._session_factory() as session:
+            healthy_proxy_account_ids = await self._healthy_proxy_account_ids(session, account_ids)
+
         candidates: list[tuple[datetime | None, Account, SubscriberInviteAccountRoute | None]] = []
         launch_created_at = ensure_utc(launch.created_at) or utc_now()
         valid_sender_count = 0
+        has_proxy_blocked_sender = False
         for account in accounts:
             try:
                 CampaignRunner._validate_sender(
                     account, require_live_session=not self._settings.dry_run
                 )
             except ConflictError:
+                continue
+            if not self._settings.dry_run and account_has_spambot_restriction(account):
+                continue
+            if int(account.id) not in healthy_proxy_account_ids:
+                has_proxy_blocked_sender = True
                 continue
             valid_sender_count += 1
             route = routes.get(int(account.id))
@@ -1530,12 +1970,19 @@ class SubscriberInviteService:
                 continue
             candidates.append((self._sender_ready_at(account), account, route))
         if not candidates:
+            if has_proxy_blocked_sender and not valid_sender_count:
+                return await self._fail_launch_for_destination(
+                    task_id,
+                    token,
+                    "proxy_unavailable",
+                    "обязательный прокси выбранных администраторов недоступен",
+                )
             if not valid_sender_count:
                 return await self._fail_launch_for_destination(
                     task_id,
                     token,
                     "sender_unavailable",
-                    "все выбранные аккаунты выключены или их сессии больше не действительны",
+                    "все выбранные аккаунты выключены, ограничены или их сессии недействительны",
                 )
             blocked_states = [
                 state
@@ -2072,7 +2519,7 @@ class SubscriberInviteService:
     ) -> SubscriberInviteTask:
         now = utc_now()
         async with self._session_factory() as session:
-            task = await self._require_task(session, task_id, token)
+            task = await self._require_task(session, task_id, token, for_update=True)
             subscriber = await session.get(Subscriber, subscriber_id)
             if subscriber is None:
                 raise NotFoundError("получатель исчез после приглашения")
@@ -2091,11 +2538,12 @@ class SubscriberInviteService:
             subscriber.reserved_invite_launch_id = None
             subscriber.last_error_code = None
             subscriber.last_error = None
+            profile_changed = False
             if delivery.username:
-                profile_changed = subscriber.username != delivery.username
-                subscriber.username = delivery.username
-            else:
-                profile_changed = False
+                normalized_username = delivery.username.strip().lstrip("@").casefold() or None
+                if normalized_username is not None and subscriber.username != normalized_username:
+                    subscriber.username = normalized_username
+                    profile_changed = True
             if delivery.is_premium is not None:
                 profile_changed = profile_changed or subscriber.is_premium != delivery.is_premium
                 subscriber.is_premium = delivery.is_premium
@@ -2149,10 +2597,26 @@ class SubscriberInviteService:
         increment_attempt: bool,
         sender_account_id: int | None = None,
     ) -> SubscriberInviteTask:
+        now = utc_now()
         async with self._session_factory() as session:
-            task = await self._require_task(session, task_id, token)
-            task.status = DirectMessageTaskStatus.QUEUED
-            task.scheduled_for = max(ensure_utc(scheduled_for) or utc_now(), utc_now())
+            task = await self._require_task(session, task_id, token, for_update=True)
+            launch = await session.get(SubscriberInviteLaunch, task.launch_id)
+            if launch is not None and launch.cancel_requested:
+                task.status = DirectMessageTaskStatus.CANCELLED
+                task.finished_at = now
+                error_code = "invite_launch_cancelled"
+                error = "запуск остановлен оператором до повторной попытки"
+                await session.execute(
+                    update(Subscriber)
+                    .where(
+                        Subscriber.id == task.subscriber_id,
+                        Subscriber.reserved_invite_launch_id == task.launch_id,
+                    )
+                    .values(reserved_invite_launch_id=None, updated_at=now)
+                )
+            else:
+                task.status = DirectMessageTaskStatus.QUEUED
+            task.scheduled_for = max(ensure_utc(scheduled_for) or now, now)
             if increment_attempt:
                 task.attempt_count += 1
             if sender_account_id is not None:
@@ -2164,9 +2628,11 @@ class SubscriberInviteService:
             # attempt and must not poison a later crash as an unknown delivery.
             task.delivery_attempted_at = None
             self._release_task_lease(task)
+            launch_id = task.launch_id
             await session.commit()
             await session.refresh(task)
-            return task
+        await self._refresh_launch(launch_id)
+        return task
 
     async def _finish_task(
         self,
@@ -2184,11 +2650,12 @@ class SubscriberInviteService:
             raise ValueError("terminal invitation task status required")
         now = utc_now()
         async with self._session_factory() as session:
-            task = await session.get(SubscriberInviteTask, task_id)
-            if task is None:
-                raise NotFoundError("задача приглашения не найдена")
-            if token is not None and task.lease_token != token:
-                raise ConflictError("задача приглашения потеряла токен выполнения")
+            if token is not None:
+                task = await self._require_task(session, task_id, token, for_update=True)
+            else:
+                task = await session.get(SubscriberInviteTask, task_id)
+                if task is None:
+                    raise NotFoundError("задача приглашения не найдена")
             task.status = status
             task.error_code = error_code
             task.error = error[:500]
@@ -2225,18 +2692,26 @@ class SubscriberInviteService:
     ) -> SubscriberInviteTask:
         now = utc_now()
         async with self._session_factory() as session:
-            task = await self._require_task(session, task_id, token)
+            task = await self._require_task(session, task_id, token, for_update=True)
             launch = await session.get(SubscriberInviteLaunch, task.launch_id)
             if launch is None:
                 raise NotFoundError("запуск приглашений не найден")
-            queued_subscriber_ids = tuple(
-                int(value)
-                for value in await session.scalars(
-                    select(SubscriberInviteTask.subscriber_id).where(
-                        SubscriberInviteTask.launch_id == launch.id,
-                        SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
-                    )
+            queued_subscriber_ids = select(SubscriberInviteTask.subscriber_id).where(
+                SubscriberInviteTask.launch_id == launch.id,
+                SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+            )
+            # Release reservations using a subquery BEFORE updating task statuses
+            # so large launches never exceed SQLite's bound-parameter limit.
+            await session.execute(
+                update(Subscriber)
+                .where(
+                    or_(
+                        Subscriber.id == task.subscriber_id,
+                        Subscriber.id.in_(queued_subscriber_ids),
+                    ),
+                    Subscriber.reserved_invite_launch_id == launch.id,
                 )
+                .values(reserved_invite_launch_id=None, updated_at=now)
             )
             task.status = DirectMessageTaskStatus.FAILED
             task.error_code = code
@@ -2256,14 +2731,6 @@ class SubscriberInviteService:
                     finished_at=now,
                     updated_at=now,
                 )
-            )
-            await session.execute(
-                update(Subscriber)
-                .where(
-                    Subscriber.id.in_((*queued_subscriber_ids, int(task.subscriber_id))),
-                    Subscriber.reserved_invite_launch_id == launch.id,
-                )
-                .values(reserved_invite_launch_id=None, updated_at=now)
             )
             launch.cancel_requested = True
             launch.status = DirectLaunchStatus.FAILED
@@ -2315,12 +2782,29 @@ class SubscriberInviteService:
             await session.commit()
 
     async def _require_task(
-        self, session: AsyncSession, task_id: int, token: str
+        self,
+        session: AsyncSession,
+        task_id: int,
+        token: str,
+        *,
+        for_update: bool = False,
     ) -> SubscriberInviteTask:
-        task = await session.get(SubscriberInviteTask, task_id)
+        if for_update:
+            await session.execute(
+                update(SubscriberInviteTask)
+                .where(SubscriberInviteTask.id == task_id)
+                .values(updated_at=SubscriberInviteTask.updated_at)
+            )
+        task = await session.get(SubscriberInviteTask, task_id, populate_existing=for_update)
         if task is None:
             raise NotFoundError("задача приглашения не найдена")
-        if task.status != DirectMessageTaskStatus.RUNNING or task.lease_token != token:
+        lease_until = ensure_utc(task.lease_until)
+        if (
+            task.status != DirectMessageTaskStatus.RUNNING
+            or task.lease_token != token
+            or lease_until is None
+            or lease_until <= utc_now()
+        ):
             raise ConflictError("задача приглашения потеряла право выполнения")
         return task
 

@@ -64,6 +64,7 @@ from proxima_traffic.bot.keyboards import (
     account_name_catalog_menu,
     account_name_confirmation,
     account_session_clear_confirmation,
+    account_tools_menu,
     accounts_menu,
     bad_target_details_menu,
     bad_targets_menu,
@@ -1357,12 +1358,12 @@ def test_target_list_catalog_has_filters_bulk_actions_and_preserves_context() ->
     assert "показано <b>121–128</b>" in text
     assert "tlf:55:2:enabled:0" in callbacks
     assert "tlf:55:2:disabled:0" in callbacks
-    assert "tls:55:2" in callbacks
+    assert "tls:55:2:problem:12" in callbacks
     assert "tlbulk:revoke:55:2:problem:12" in callbacks
     assert "tlall:approve:55:2:problem:12" in callbacks
     assert "tlall:revoke:55:2:problem:12" in callbacks
-    assert "targets:bulk:approve:4" in standalone_callbacks
-    assert "targets:bulk:revoke:4" in standalone_callbacks
+    assert "targets:bulk:approve:4:all" in standalone_callbacks
+    assert "targets:bulk:revoke:4:all" in standalone_callbacks
     assert details.inline_keyboard[-1][0].callback_data == "tlf:55:2:problem:12"
 
 
@@ -1557,7 +1558,7 @@ def test_home_screens_give_a_next_step_and_consistent_workflow_context() -> None
     assert "Следующий шаг" in direct_messages_home_text(dashboard)
     assert "Импортируйте первую базу" in direct_messages_home_text(dashboard)
     assert "Текущий режим: симуляция" in direct_messages_home_text(dashboard)
-    assert "Отправлено и подтверждено: <b>0</b>" in direct_messages_home_text(dashboard)
+    assert "Настроек диалогов подтверждено: <b>0</b>" in direct_messages_home_text(dashboard)
     assert "Как это работает" in subscriber_invites_home_text()
     assert "общей базы" in subscriber_invites_home_text()
     assert "Добавлять участников" in invite_destination_prompt_text()
@@ -2024,7 +2025,9 @@ def test_account_card_explains_protective_spambot_pause_without_enable_button() 
         ),
     )
 
-    details = account_details_text(account, proxy_slot=None, daily_limit=200)
+    details = account_details_text(
+        account, proxy_slot=None, daily_limit=200, include_diagnostics=True,
+    )
     callbacks = {
         button.callback_data
         for row in account_details_menu(account, 0, has_proxy=False).inline_keyboard
@@ -2079,8 +2082,12 @@ def test_bulk_account_session_check_ui_offers_delete_only_for_revoked_sessions()
     }
     text = account_bulk_check_text(summary)
 
-    assert "account:check:all:0" in callbacks
-    assert "account:spambot:all:0" in callbacks
+    assert "account:tools:0" in callbacks
+    tool_callbacks = {
+        button.callback_data for row in account_tools_menu(0).inline_keyboard for button in row
+    }
+    assert "account:check:all:0" in tool_callbacks
+    assert "account:spambot:all:0" in tool_callbacks
     assert "account:check:purge:ask:2" in result_callbacks
     assert "account:spambot:all:2" in result_callbacks
     assert "account:delete:ask:8:2" in result_callbacks
@@ -2141,7 +2148,10 @@ def test_account_name_catalog_ui_has_preview_bulk_action_and_real_change_warning
     assert "даже при включённом тестовом режиме рассылок" in overview
     assert "teen-profile</b> → Лера М." in preview
     assert "реальное изменение публичных профилей" in preview
-    assert "account:names:menu" in list_callbacks
+    assert "account:tools:0" in list_callbacks
+    assert "account:names:menu" in {
+        button.callback_data for row in account_tools_menu(0).inline_keyboard for button in row
+    }
     source_menu = account_import_sources_menu(page=3)
     source_callbacks = {
         button.callback_data
@@ -3186,7 +3196,7 @@ def test_keyboard_theme_uses_one_navigation_language_across_modules() -> None:
     assert "⌂ Главная" in direct_labels
     assert "⌂ Главная" in invite_labels
     assert cancel_menu().inline_keyboard[0][0].text == "× Отменить"
-    assert direct_blacklist_menu().inline_keyboard[-1][0].text == "‹ К личным сообщениям"
+    assert direct_blacklist_menu().inline_keyboard[-1][0].text == "‹ К автоудалению"
     invite_blacklist = direct_blacklist_menu(
         add_callback="inv:blacklist:add",
         back_callback="inv:home",

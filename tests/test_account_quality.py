@@ -207,7 +207,7 @@ async def test_profile_result_cannot_revive_cleared_session(app, monkeypatch):
     aid = await account_row(app, first_name="Old", session_encrypted="old")
     service = app.state.account_service
 
-    async def operation(account_id, callback):
+    async def operation(account_id, callback, **kwargs):
         async with app.state.database.session_factory() as session:
             stored = await session.get(Account, account_id)
             stored.session_encrypted = None
@@ -228,7 +228,7 @@ async def test_profile_result_cannot_revive_cleared_session(app, monkeypatch):
 async def test_unconfirmed_profile_name_is_not_reported_as_saved(app, monkeypatch):
     aid = await account_row(app, first_name="Old")
 
-    async def operation(*args):
+    async def operation(*args, **kwargs):
         return SimpleNamespace(first_name="Old", last_name="", photo=None), None
 
     monkeypatch.setattr(app.state.account_service, "_run_profile_operation", operation)
@@ -247,7 +247,7 @@ async def test_bio_is_confirmed_from_full_profile(app, monkeypatch):
                 return SimpleNamespace(full_user=SimpleNamespace(about="Old"))
             return SimpleNamespace()
 
-    async def operation(account_id, callback):
+    async def operation(account_id, callback, **kwargs):
         result = await callback(Client())
         return SimpleNamespace(first_name="Name", photo=None), result
 
@@ -261,7 +261,7 @@ async def test_bio_is_confirmed_from_full_profile(app, monkeypatch):
 async def test_profile_photo_requires_matching_server_photo(app, monkeypatch):
     aid = await account_row(app, has_profile_photo=False)
 
-    async def operation(*args):
+    async def operation(*args, **kwargs):
         return SimpleNamespace(photo=SimpleNamespace(photo_id=41)), SimpleNamespace(
             photo=SimpleNamespace(id=42)
         )
@@ -291,7 +291,7 @@ async def test_photo_deletion_records_only_confirmed_ids_and_actual_photo(app, m
         async def __call__(self, request):
             return [41, 41, 999]
 
-    async def operation(account_id, callback):
+    async def operation(account_id, callback, **kwargs):
         result = await callback(Client())
         return SimpleNamespace(photo=SimpleNamespace(photo_id=42)), result
 
@@ -607,7 +607,7 @@ async def test_unconfirmed_photo_deletion_is_not_success_even_with_empty_gallery
         async def __call__(self, request):
             return []
 
-    async def operation(account_id, callback):
+    async def operation(account_id, callback, **kwargs):
         result = await callback(Client())
         return SimpleNamespace(photo=None), result
 

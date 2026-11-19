@@ -7,9 +7,9 @@ import logging
 from html import escape
 from io import BytesIO
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -27,14 +27,22 @@ from proxima_traffic.bot.middleware import (
     record_callback_telegram_api,
     start_callback_telegram_api,
 )
-from proxima_traffic.bot.panel import remember_recovered_panel, screen_is_uneditable
+from proxima_traffic.bot.panel import (
+    answer_panel_input,
+    edit_panel_message,
+)
 from proxima_traffic.bot.states import StoryTaggingCreateState
-from proxima_traffic.bot.story_ui import add_story_pages, story_mode_label, story_next_run_text
+from proxima_traffic.bot.story_ui import (
+    add_story_pages,
+    story_mode_label,
+    story_next_run_text,
+    story_results_screen,
+)
 from proxima_traffic.bot.ui import fit_panel_text, polish_markup, screen_title, section
 from proxima_traffic.config import Settings
 from proxima_traffic.content import ContentError, StoredMedia, store_media
 from proxima_traffic.direct_messages import DirectMessageService
-from proxima_traffic.models import StoryCampaignStatus, SubscriberList
+from proxima_traffic.models import StoryCampaignStatus, SubscriberList, SubscriberSegment
 from proxima_traffic.story_content import prepare_story_photo
 from proxima_traffic.story_tagging import (
     StoryTaggingCampaignView,
@@ -50,6 +58,20 @@ if TYPE_CHECKING:
 story_router = Router(name="story_tagging")
 
 PAGE_SIZE = 8
+
+STORY_SEGMENT_LABELS = {
+    SubscriberSegment.ALL: "Все подписчики",
+    SubscriberSegment.PREMIUM: "Только Telegram Premium",
+    SubscriberSegment.NON_PREMIUM: "Без Telegram Premium",
+}
+
+
+def _story_segment_label(value: SubscriberSegment | str | None) -> str:
+    try:
+        segment = SubscriberSegment(value) if value is not None else SubscriberSegment.ALL
+    except ValueError:
+        segment = SubscriberSegment.ALL
+    return STORY_SEGMENT_LABELS.get(segment, "Все подписчики")
 
 
 # ---------------------------------------------------------------------------
@@ -77,11 +99,16 @@ def story_tagging_home_text(dashboard: StoryTaggingDashboard) -> str:
         section("Статистика теггинга"),
         f"• Активных кампаний: <b>{dashboard.active_campaign_count}</b>"
         f" / {dashboard.campaign_count}",
-        f"• Опубликовано историй: <b>{dashboard.succeeded_tasks}</b>",
-        f"• Отметок пользователей: <b>{dashboard.total_tagged_users:,}</b>",
+        f"• Реальных публикаций: <b>{dashboard.live_stories}</b>",
+        f"• Реальных отметок: <b>{dashboard.live_tags:,}</b>",
+        f"• Симуляция: <b>{dashboard.simulated_stories}</b> историй · "
+        f"<b>{dashboard.simulated_tags}</b> отметок",
+        f"• Старые результаты без режима: <b>{dashboard.unknown_stories}</b> историй · "
+        f"<b>{dashboard.unknown_tags}</b> отметок",
         f"• Задач в очереди: <b>{pending}</b>",
         f"• Пропущено задач: <b>{dashboard.skipped_tasks}</b>",
-        f"• Режим отправки: <b>{'Симуляция' if dashboard.simulated else 'Реальная публикация'}</b>",
+        f"• Режим новых заказов: <b>{'Симуляция' if dashboard.simulated else 'LIVE'}</b>",
+        "Для отметок проверяется отдельное разрешение Telegram, в том числе требование Premium.",
     ]
     return "\n".join(lines)
 
@@ -165,12 +192,14 @@ def story_campaign_text(campaign: StoryTaggingCampaignView) -> str:
         section("Параметры кампании"),
         f"• Режим: <b>{story_mode_label(campaign.simulated, 'Реальная публикация')}</b>",
         f"• База подписчиков: <b>{escape(campaign.subscriber_list_name)}</b>",
+        f"• Сегмент: <b>{_story_segment_label(campaign.segment)}</b>",
         f"• Формат медиа: <b>{campaign.media_kind.upper()}</b>"
         f" ({escape(campaign.media_name or 'файл')})",
         f"• Отметок на историю: <b>{campaign.tags_per_story}</b>",
         f"• Цель отметок: <b>{campaign.total_target_tags}</b>",
         f"• Лимит на аккаунт в день: <b>{campaign.daily_limit_per_account}</b> историй",
         f"• Пауза аккаунта между историями: <b>{campaign.cooldown_seconds} сек.</b>",
+        f"• Защита повторной отметки между заказами: <b>{campaign.contact_cooldown_days} дн.</b>",
         "",
         section("Прогресс выполнения"),
         f"• Опубликовано историй: <b>{campaign.succeeded_tasks}</b> / {campaign.total_tasks}",
@@ -200,6 +229,12 @@ def story_campaign_text(campaign: StoryTaggingCampaignView) -> str:
 
 def story_campaign_keyboard(campaign: StoryTaggingCampaignView) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(
+        text="Результаты и получатели", callback_data=f"story:results:{campaign.id}:0"
+    ))
+    builder.row(InlineKeyboardButton(
+        text="Аккаунты заказа", callback_data=f"story:manage_accounts:{campaign.id}:0"
+    ))
 
     if campaign.status == StoryCampaignStatus.ACTIVE:
         builder.row(
@@ -226,18 +261,100 @@ def story_campaign_keyboard(campaign: StoryTaggingCampaignView) -> InlineKeyboar
     return polish_markup(builder.as_markup())
 
 
+@story_router.callback_query(F.data.regexp(r"^story:results:\d+:\d+$"))
+async def show_story_results(callback: CallbackQuery, story_tagging: StoryTaggingService):
+    _, _, campaign_id, page = callback.data.split(":")
+    try:
+        report = await story_tagging.list_results(int(campaign_id), int(page))
+    except ValueError as exc:
+        await _safe_callback_answer(callback, str(exc), show_alert=True)
+        return
+    text, markup = story_results_screen(report)
+    await _edit_screen(callback, text, markup)
+
+
+async def _show_story_managed_accounts(callback, service, campaign_id, page):
+    accounts = await service.list_accounts_for_campaign(campaign_id)
+    page = min(max(0, page), max(0, (len(accounts) - 1) // 8))
+    builder = InlineKeyboardBuilder()
+    lines = [screen_title("Аккаунты заказа"), "Выбранный состав сохраняется. "
+             "Включение аккаунта не возобновляет приостановленный заказ автоматически."]
+    for account in accounts[page * 8:(page + 1) * 8]:
+        badge = "✓" if account["enabled"] else "○"
+        builder.row(InlineKeyboardButton(
+            text=f"{badge} {account['label'][:35]}",
+            callback_data=f"story:toggle_account:{campaign_id}:{account['id']}:{page}",
+        ))
+        if account["reason"]:
+            lines.append(f"• {escape(account['label'][:30])}: {escape(account['reason'])}")
+    add_story_pages(builder, page, len(accounts), f"story:manage_accounts:{campaign_id}", size=8)
+    builder.row(InlineKeyboardButton(text="К заказу", callback_data=f"story:view:{campaign_id}"))
+    await _edit_screen(callback, "\n".join(lines), builder.as_markup())
+
+
+@story_router.callback_query(F.data.regexp(r"^story:manage_accounts:\d+:\d+$"))
+async def manage_story_accounts(callback: CallbackQuery, story_tagging: StoryTaggingService):
+    await _safe_callback_answer(callback)
+    _, _, campaign_id, page = callback.data.split(":")
+    await _show_story_managed_accounts(callback, story_tagging, int(campaign_id), int(page))
+
+
+@story_router.callback_query(F.data.regexp(r"^story:toggle_account:\d+:\d+:\d+$"))
+async def toggle_story_account(callback: CallbackQuery, story_tagging: StoryTaggingService):
+    _, _, campaign_id, account_id, page = callback.data.split(":")
+    try:
+        await story_tagging.toggle_campaign_account(int(campaign_id), int(account_id))
+    except ValueError as exc:
+        await _safe_callback_answer(callback, str(exc), show_alert=True)
+        return
+    await _safe_callback_answer(callback)
+    await _show_story_managed_accounts(callback, story_tagging, int(campaign_id), int(page))
+
+
 def story_select_list_keyboard(
     lists: list[SubscriberList], page: int = 0, total: int = 0
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for sub_list in lists[:20]:
+        username_count = getattr(sub_list, "username_count", None)
+        count_label = (
+            f"{sub_list.member_count:,} · @ {username_count:,}"
+            if username_count is not None
+            else f"{sub_list.member_count:,} чел."
+        )
         builder.row(
             InlineKeyboardButton(
-                text=f"📁 {sub_list.name} ({sub_list.member_count:,} чел.)",
+                text=f"📁 {sub_list.name} ({count_label})",
                 callback_data=f"story:set_list:{sub_list.id}",
             )
         )
     add_story_pages(builder, page, total, "story:lists")
+    builder.row(InlineKeyboardButton(text="« Отмена", callback_data="story:cancel"))
+    return polish_markup(builder.as_markup())
+
+
+def story_segment_keyboard(sub_list: SubscriberList | None = None) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    all_label = (
+        f"Все ({sub_list.member_count:,})" if sub_list is not None else "Все подписчики"
+    )
+    prem_label = (
+        f"★ Только Premium ({sub_list.premium_count:,})"
+        if sub_list is not None
+        else "★ Только Premium"
+    )
+    non_prem_label = (
+        f"Без Premium ({sub_list.non_premium_count:,})"
+        if sub_list is not None
+        else "Без Premium"
+    )
+    builder.row(
+        InlineKeyboardButton(text=prem_label, callback_data="story:segment:premium"),
+    )
+    builder.row(
+        InlineKeyboardButton(text=all_label, callback_data="story:segment:all"),
+        InlineKeyboardButton(text=non_prem_label, callback_data="story:segment:non_premium"),
+    )
     builder.row(InlineKeyboardButton(text="« Отмена", callback_data="story:cancel"))
     return polish_markup(builder.as_markup())
 
@@ -302,7 +419,7 @@ async def _safe_callback_answer(
     *,
     show_alert: bool | None = None,
 ) -> bool:
-    return await acknowledge_callback(callback, text, show_alert=show_alert)
+    return await acknowledge_callback(callback, text, show_alert=show_alert, wait=False)
 
 
 async def _edit_screen(
@@ -326,19 +443,14 @@ async def _edit_screen(
     answer_task = asyncio.create_task(_safe_callback_answer(callback)) if answer else None
     api_started_at = start_callback_telegram_api()
     try:
-        await callback.message.edit_text(fitted_text, reply_markup=markup)
-    except TelegramBadRequest as exc:
-        if screen_is_uneditable(exc):
-            restored = await callback.message.answer(fitted_text, reply_markup=markup)
-            if isinstance(restored, Message):
-                await remember_recovered_panel(restored)
-        elif "message is not modified" not in str(exc).lower():
-            logger.warning("TelegramBadRequest in story_tagging _edit_screen: %s", exc)
-    except Exception as exc:
-        logger.exception("Unexpected error in story_tagging _edit_screen: %s", exc)
+        updated = await edit_panel_message(
+            callback.message, fitted_text, markup,
+            is_current=lambda: callback_is_current(callback),
+        )
+        if updated:
+            mark_callback_screen_updated()
     finally:
         record_callback_telegram_api(api_started_at, operation="edit")
-        mark_callback_screen_updated()
         if answer_task is not None:
             await answer_task
 
@@ -470,11 +582,10 @@ async def handle_story_view(
     callback: CallbackQuery,
     story_tagging: StoryTaggingService,
 ) -> None:
-    await _safe_callback_answer(callback)
     campaign_id = int(callback.data.split(":")[-1])
     campaign = await story_tagging.get_campaign(campaign_id)
     if campaign is None:
-        await _safe_callback_answer(callback, "Кампания не найдена")
+        await _safe_callback_answer(callback, "Кампания не найдена", show_alert=True)
         return
 
     text = story_campaign_text(campaign)
@@ -549,9 +660,14 @@ async def begin_story_creation(
     await _safe_callback_answer(callback)
     await state.clear()
     await state.set_state(StoryTaggingCreateState.name)
+    if isinstance(callback.message, Message):
+        await state.update_data(
+            origin_chat_id=callback.message.chat.id,
+            origin_message_id=callback.message.message_id,
+        )
 
     lines = [
-        screen_title("＋ Новая кампания теггинга", "Шаг 1 из 5"),
+        screen_title("＋ Новая кампания теггинга", "Шаг 1 из 9"),
         "",
         "Введите понятное <b>название</b> для кампании теггинга в историях "
         "(например: <i>Теггинг Крипта 21.10</i>):",
@@ -567,28 +683,54 @@ async def process_story_name(
 ) -> None:
     name = (message.text or "").strip()
     if not (2 <= len(name) <= 100):
-        await message.answer("Название должно содержать от 2 до 100 символов. Попробуйте снова:")
+        await answer_panel_input(
+            message, state, "Название должно содержать от 2 до 100 символов. Попробуйте снова:"
+        )
         return
 
     await state.update_data(name=name)
-    await state.set_state(StoryTaggingCreateState.subscriber_list)
-
     lists, total = await direct_messages.list_ready_subscriber_lists(0, 20)
     if not lists:
-        await message.answer(
+        await answer_panel_input(
+            message, state,
             "Нет готовых баз. Загрузите базу в разделе «База подписчиков».",
             reply_markup=story_cancel_keyboard(),
         )
         return
 
+    if total == 1 and len(lists) == 1:
+        primary = lists[0]
+        await state.update_data(list_id=primary.id, list_name=primary.name)
+        await state.set_state(StoryTaggingCreateState.segment)
+        premium_count = int(getattr(primary, "premium_count", 0) or 0)
+        username_count = int(getattr(primary, "username_count", 0) or 0)
+        lines = [
+            screen_title("＋ Выбор сегмента аудитории", "Шаг 2 из 9"),
+            "",
+            f"Кампания: <b>{escape(name)}</b>",
+            f"База: <b>{escape(primary.name)}</b>",
+            f"Всего: <b>{primary.member_count:,}</b> · Premium: <b>{premium_count:,}</b> · "
+            f"С @username: <b>{username_count:,}</b>",
+            "",
+            "Для отметок подходят подписчики с актуальным <code>@username</code>. "
+            "Выберите сегмент аудитории:",
+        ]
+        await answer_panel_input(
+            message, state, "\n".join(lines), reply_markup=story_segment_keyboard(primary)
+        )
+        return
+
+    await state.set_state(StoryTaggingCreateState.subscriber_list)
+
     lines = [
-        screen_title("＋ Выбор базы подписчиков", "Шаг 2 из 5"),
+        screen_title("＋ Выбор базы подписчиков", "Шаг 2 из 9"),
         "",
         f"Кампания: <b>{escape(name)}</b>",
         "",
         "Выберите базу, из которой брать пользователей для отметок в историях:",
     ]
-    await message.answer(
+    await answer_panel_input(
+        message, state,
         "\n".join(lines), reply_markup=story_select_list_keyboard(lists, total=total)
     )
 
@@ -599,7 +741,6 @@ async def process_story_name(
 async def handle_story_list_page(
     callback: CallbackQuery, direct_messages: DirectMessageService
 ) -> None:
-    await _safe_callback_answer(callback)
     page = int(callback.data.split(":")[-1])
     lists, total = await direct_messages.list_ready_subscriber_lists(page, 20)
     await _edit_screen(
@@ -617,20 +758,49 @@ async def process_story_list_selection(
     state: FSMContext,
     direct_messages: DirectMessageService,
 ) -> None:
-    await _safe_callback_answer(callback)
     list_id = int(callback.data.split(":")[-1])
     sub_list = await direct_messages.get_subscriber_list(list_id)
     if sub_list is None:
-        await _safe_callback_answer(callback, "База не найдена")
+        await _safe_callback_answer(callback, "База не найдена", show_alert=True)
         return
 
     await state.update_data(list_id=list_id, list_name=sub_list.name)
-    await state.set_state(StoryTaggingCreateState.media)
+    await state.set_state(StoryTaggingCreateState.segment)
 
     lines = [
-        screen_title("＋ Загрузка истории", "Шаг 3 из 5"),
+        screen_title("＋ Выбор сегмента аудитории", "Шаг 2 из 9"),
         "",
         f"База: <b>{escape(sub_list.name)}</b>",
+        f"Всего: <b>{sub_list.member_count:,}</b> · Premium: <b>{sub_list.premium_count:,}</b> · "
+        f"С @username: <b>{sub_list.username_count:,}</b>",
+        "",
+        "Выберите сегмент аудитории для отметок:",
+    ]
+    await _edit_screen(callback, "\n".join(lines), story_segment_keyboard(sub_list))
+
+
+@story_router.callback_query(
+    StoryTaggingCreateState.segment, F.data.startswith("story:segment:")
+)
+async def process_story_segment_selection(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    raw_segment = callback.data.split(":")[-1]
+    try:
+        segment = SubscriberSegment(raw_segment)
+    except ValueError:
+        await _safe_callback_answer(callback, "Неизвестный сегмент", show_alert=True)
+        return
+    await state.update_data(segment=segment.value)
+    await state.set_state(StoryTaggingCreateState.media)
+    data = await state.get_data()
+
+    lines = [
+        screen_title("＋ Загрузка истории", "Шаг 3 из 9"),
+        "",
+        f"База: <b>{escape(data.get('list_name', ''))}</b>",
+        f"Сегмент: <b>{_story_segment_label(segment)}</b>",
         "",
         "Отправьте <b>фото</b> или <b>видео</b>, которое будет опубликовано в истории.",
         "<i>Форматы: JPG, PNG, MP4. Фото будет подготовлено в 9:16 без обрезки, с полями.</i>",
@@ -648,7 +818,9 @@ async def process_story_media(
     try:
         stored = await _extract_story_media(message, bot, settings)
     except ContentError as exc:
-        await message.answer(str(exc), reply_markup=story_cancel_keyboard())
+        await answer_panel_input(
+            message, state, escape(str(exc)), reply_markup=story_cancel_keyboard()
+        )
         return
 
     await state.update_data(
@@ -660,13 +832,15 @@ async def process_story_media(
     await state.set_state(StoryTaggingCreateState.caption)
 
     lines = [
-        screen_title("＋ Подпись к истории", "Шаг 4 из 5"),
+        screen_title("＋ Подпись к истории", "Шаг 4 из 9"),
         "",
         f"Файл истории успешно загружен: <b>{stored.kind.upper()}</b>",
         "",
         "Введите подпись к истории. Для истории только с отметками отправьте <code>/skip</code>:",
     ]
-    await message.answer("\n".join(lines), reply_markup=story_cancel_keyboard())
+    await answer_panel_input(
+        message, state, "\n".join(lines), reply_markup=story_cancel_keyboard()
+    )
 
 
 @story_router.message(StoryTaggingCreateState.caption)
@@ -677,19 +851,23 @@ async def process_story_caption(
     text = (message.text or "").strip()
     caption = "" if text == "/skip" else text
     if message.text is None or len(caption.encode("utf-16-le")) // 2 > 2014:
-        await message.answer("Отправьте подпись текстом до 2014 символов или /skip.")
+        await answer_panel_input(
+            message, state, "Отправьте подпись текстом до 2014 символов или /skip."
+        )
         return
 
     await state.update_data(caption=caption)
     await state.set_state(StoryTaggingCreateState.tags_per_story)
 
     lines = [
-        screen_title("＋ Количество отметок на одну историю", "Шаг 5 из 5"),
+        screen_title("＋ Количество отметок на одну историю", "Шаг 5 из 9"),
         "",
         "Сколько пользователей отмечать в <b>каждой</b> опубликованной истории?",
         "<i>Если подпись и отметки не помещаются, база будет разбита на большее число историй.</i>",
     ]
-    await message.answer("\n".join(lines), reply_markup=story_tags_per_story_keyboard())
+    await answer_panel_input(
+        message, state, "\n".join(lines), reply_markup=story_tags_per_story_keyboard()
+    )
 
 
 @story_router.callback_query(
@@ -699,20 +877,37 @@ async def process_story_tags_choice(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     tags_per_story = int(callback.data.split(":")[-1])
     await state.update_data(tags_per_story=tags_per_story)
     await state.set_state(StoryTaggingCreateState.total_tags)
 
     lines = [
-        screen_title("＋ Общая цель отметок"),
+        screen_title("＋ Общая цель отметок", "Шаг 6 из 9"),
         "",
         f"Отметок на историю: <b>{tags_per_story}</b>",
         "",
-        "Сколько всего человек из базы необходимо отметить?",
-        "<i>База будет разбита на истории и распределена между активными аккаунтами.</i>",
+        "Выберите количество людей из базы для отметки или отправьте своё число "
+        "(от 1 до 1 000 000):",
+        "<i>База будет разбита на истории и распределена между выбранными аккаунтами.</i>",
     ]
     await _edit_screen(callback, "\n".join(lines), story_total_tags_keyboard())
+
+
+def _story_repeat_prompt() -> tuple[str, InlineKeyboardMarkup]:
+    builder = InlineKeyboardBuilder()
+    for days in (0, 1, 7, 30):
+        builder.row(InlineKeyboardButton(
+            text="Без защиты" if days == 0 else f"{days} дн.",
+            callback_data=f"story:repeat:{days}",
+        ))
+    builder.row(InlineKeyboardButton(text="Отмена", callback_data="story:cancel"))
+    text = (
+        screen_title("Повторные отметки", "Шаг 7 из 9") + "\n\n"
+        "Как долго исключать уже отмеченного человека из новых заказов? "
+        "Защита общая для выбранных и других отправителей. Неизвестный результат "
+        "защищён минимум сутки. Срок жизни самой истории — 24 часа."
+    )
+    return text, builder.as_markup()
 
 
 @story_router.callback_query(
@@ -721,27 +916,147 @@ async def process_story_tags_choice(
 async def process_story_total_choice(
     callback: CallbackQuery,
     state: FSMContext,
+    story_tagging: StoryTaggingService,
 ) -> None:
-    await _safe_callback_answer(callback)
+    del story_tagging
     total_tags = int(callback.data.split(":")[-1])
+    if not 1 <= total_tags <= 1_000_000:
+        await _safe_callback_answer(
+            callback, "Цель должна быть от 1 до 1 000 000", show_alert=True
+        )
+        return
+    await state.update_data(total_tags=total_tags, selected_account_ids=[])
+    await state.set_state(StoryTaggingCreateState.cooldown)
+    text, markup = _story_repeat_prompt()
+    await _edit_screen(callback, text, markup)
+
+
+@story_router.message(StoryTaggingCreateState.total_tags)
+async def process_story_total_text_input(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    raw = (message.text or "").strip().replace(" ", "")
+    try:
+        total_tags = int(raw)
+    except ValueError:
+        total_tags = 0
+    if not 1 <= total_tags <= 1_000_000:
+        await answer_panel_input(
+            message,
+            state,
+            "Введите целое число от 1 до 1 000 000 или выберите вариант кнопкой ниже.",
+            reply_markup=story_total_tags_keyboard(),
+        )
+        return
+    await state.update_data(total_tags=total_tags, selected_account_ids=[])
+    await state.set_state(StoryTaggingCreateState.cooldown)
+    text, markup = _story_repeat_prompt()
+    await answer_panel_input(message, state, text, reply_markup=markup)
+
+
+@story_router.callback_query(StoryTaggingCreateState.cooldown, F.data.regexp(r"^story:repeat:\d+$"))
+async def process_story_repeat_choice(
+    callback: CallbackQuery, state: FSMContext, story_tagging: StoryTaggingService
+):
+    days = int(callback.data.rsplit(":", 1)[1])
+    if days not in {0, 1, 7, 30}:
+        await _safe_callback_answer(callback, "Неизвестный срок", show_alert=True)
+        return
+    await state.update_data(contact_cooldown_days=days)
+    await state.set_state(StoryTaggingCreateState.accounts)
+    await _show_story_accounts(callback, state, story_tagging)
+
+
+async def _show_story_accounts(callback, state, story_tagging, page=0):
+    accounts = await story_tagging.list_available_accounts()
     data = await state.get_data()
+    selected = set(data.get("selected_account_ids", []))
+    page = min(max(0, page), max(0, (len(accounts) - 1) // 8))
+    await state.update_data(account_page=page)
+    builder = InlineKeyboardBuilder()
+    for account in accounts[page * 8:(page + 1) * 8]:
+        premium = " · Premium" if account.is_premium else " · Premium не подтверждён"
+        builder.row(InlineKeyboardButton(
+            text=f"{'✓' if account.id in selected else '○'} {account.label[:22]}{premium}",
+            callback_data=f"story:acc:toggle:{account.id}",
+        ))
+    add_story_pages(builder, page, len(accounts), "story:acc:page", size=8)
+    builder.row(
+        InlineKeyboardButton(text="Выбрать всех", callback_data="story:acc:all"),
+        InlineKeyboardButton(text="Очистить", callback_data="story:acc:none"),
+    )
+    builder.row(InlineKeyboardButton(text="Продолжить", callback_data="story:acc:done"))
+    builder.row(InlineKeyboardButton(text="Отмена", callback_data="story:cancel"))
+    text = (
+        screen_title("Выбор аккаунтов для отметок", "Шаг 8 из 9") + "\n\n"
+        f"Выбрано: <b>{len(selected)}</b> · доступно: <b>{len(accounts)}</b>.\n"
+        "Истории будут публичными. Выберите отправителей явно. "
+        "Разрешение публикации и разрешение отметок Telegram проверяет отдельно; "
+        "для отметок может требоваться Premium. Неподходящий отправитель не заменяется "
+        "аккаунтом вне вашего выбора."
+    )
+    await _edit_screen(callback, text, builder.as_markup())
 
-    await state.update_data(total_tags=total_tags)
+
+@story_router.callback_query(StoryTaggingCreateState.accounts, F.data.startswith("story:acc:"))
+async def process_story_account_selection(
+    callback: CallbackQuery, state: FSMContext, story_tagging: StoryTaggingService
+):
+    data = await state.get_data()
+    selected = set(data.get("selected_account_ids", []))
+    accounts = await story_tagging.list_available_accounts()
+    available = {account.id for account in accounts}
+    parts = callback.data.split(":")
+    action = parts[2]
+    page = data.get("account_page", 0)
+    if action == "toggle" and len(parts) == 4 and parts[3].isdigit():
+        account_id = int(parts[3])
+        if account_id in selected:
+            selected.remove(account_id)
+        elif account_id in available:
+            selected.add(account_id)
+    elif action == "all":
+        selected = available
+    elif action == "none":
+        selected = set()
+    elif action == "page" and len(parts) == 4 and parts[3].isdigit():
+        page = int(parts[3])
+    elif action == "done":
+        if not selected or selected - available:
+            await _safe_callback_answer(
+                callback, "Выберите доступных отправителей; часть выбора могла устареть",
+                show_alert=True,
+            )
+            return
+        await state.update_data(account_ids=sorted(selected))
+        await _show_story_confirmation(callback, state)
+        return
+    await state.update_data(selected_account_ids=sorted(selected))
+    await _show_story_accounts(callback, state, story_tagging, page)
+
+
+async def _show_story_confirmation(callback, state):
+    data = await state.get_data()
     await state.set_state(StoryTaggingCreateState.confirm)
-
+    total_tags = data["total_tags"]
     tags_per_story = data.get("tags_per_story", 5)
     stories_needed = max(1, (total_tags + tags_per_story - 1) // tags_per_story)
 
     lines = [
-        screen_title("🚀 Подтверждение запуска теггинга"),
+        screen_title("🚀 Подтверждение запуска теггинга", "Шаг 9 из 9"),
         "",
         f"• Название: <b>{escape(data.get('name', 'Теггинг'))}</b>",
         f"• База: <b>{escape(data.get('list_name', ''))}</b>",
+        f"• Сегмент: <b>{_story_segment_label(data.get('segment'))}</b>",
         f"• Медиа: <b>{data.get('media_kind', 'photo').upper()}</b>",
         f"• Отметок на историю: <b>{tags_per_story}</b>",
         f"• Всего отметок: <b>{total_tags}</b>",
         f"• Будет создано историй: <b>~{stories_needed}</b>",
-        "• Отправители: <b>Все активные аккаунты</b>",
+        f"• Выбранных отправителей: <b>{len(data['account_ids'])}</b>",
+        f"• Защита повторной отметки: <b>{data.get('contact_cooldown_days', 7)} дн.</b>",
+        "• Публичная история · срок 24 часа · до 3 историй на аккаунт в сутки программы",
+        "• Пауза между публикациями аккаунта: 120 секунд",
         "",
         "Доставка уведомлений зависит от настроек Telegram получателя.",
         "Нажмите <b>«Запустить теггинг»</b> для старта:",
@@ -757,13 +1072,19 @@ async def process_story_launch(
 ) -> None:
     await _safe_callback_answer(callback, "Создание кампании…")
     data = await state.get_data()
-    if not all(key in data for key in ("name", "list_id", "media_path")):
+    if not all(key in data for key in ("name", "list_id", "media_path", "account_ids")):
         await state.clear()
         await _edit_screen(
-            callback, "Мастер устарел. Создайте кампанию заново.", story_home_keyboard()
+            callback,
+            "Мастер устарел. Создайте кампанию заново.",
+            story_home_keyboard(),
+            answer=False,
         )
         return
     try:
+        request_key = data.get("request_key") or uuid4().hex
+        await state.update_data(request_key=request_key)
+        segment = SubscriberSegment(data.get("segment") or SubscriberSegment.ALL.value)
         campaign = await story_tagging.create_campaign(
             name=data["name"],
             subscriber_list_id=data["list_id"],
@@ -776,18 +1097,21 @@ async def process_story_launch(
             total_target_tags=data.get("total_tags", 50),
             daily_limit_per_account=3,
             cooldown_seconds=120,
+            account_ids=data["account_ids"],
+            request_key=request_key,
+            contact_cooldown_days=data.get("contact_cooldown_days", 7),
+            segment=segment,
         )
     except Exception as exc:
-        await _safe_callback_answer(callback, "Ошибка при создании")
         await _edit_screen(
             callback,
             f"❌ <b>Не удалось создать кампанию</b>: {escape(str(exc))}",
             story_home_keyboard(),
+            answer=False,
         )
         return
 
     await state.clear()
-    await _safe_callback_answer(callback, "Кампания успешно запущена! 🚀")
     text = f"✅ <b>Кампания теггинга запущена!</b>\n\n{story_campaign_text(campaign)}"
     keyboard = story_campaign_keyboard(campaign)
-    await _edit_screen(callback, text, keyboard)
+    await _edit_screen(callback, text, keyboard, answer=False)

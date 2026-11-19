@@ -69,15 +69,19 @@ def decode_blacklist_document(content: bytes) -> str:
         raise ValueError("сохраните TXT в UTF-8 или UTF-16 с BOM") from exc
 
 
-def subscriber_blacklisted_condition() -> ColumnElement[bool]:
-    """Keep audience selection and replacement selection consistent."""
-
-    return or_(
+def subscriber_blacklist_matches() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """Return the ID and username matches for the same subscriber profile."""
+    return (
         Subscriber.telegram_user_id.in_(select(MentionBlacklistEntry.telegram_user_id)),
         func.coalesce(func.lower(Subscriber.username), "").in_(
             select(MentionBlacklistUsernameEntry.username)
         ),
     )
+
+
+def subscriber_blacklisted_condition() -> ColumnElement[bool]:
+    """Keep audience selection and replacement selection consistent."""
+    return or_(*subscriber_blacklist_matches())
 
 
 async def user_is_blacklisted(

@@ -11,10 +11,11 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from proxima_traffic.account_state import session_fingerprint
 from proxima_traffic.content import (
     ALLOWED_MEDIA_KINDS,
     ContentError,
@@ -1612,9 +1613,14 @@ class ChannelCommentService:
             return
         run, rule, steps, step = context
         account_id = step.account_id
+        expected_session: str | None = None
 
         async def before_send() -> None:
-            await self._mark_comment_dispatch(run_id, lease_token, account_id)
+            await self._mark_comment_dispatch(
+                run_id, lease_token, account_id,
+                expected_session_fingerprint=expected_session,
+                is_message_edit=is_message_edit,
+            )
 
         dispatch_kwargs = (
             {"before_send": before_send}
@@ -1644,6 +1650,7 @@ class ChannelCommentService:
             )
 
         async def deliver() -> ChannelCommentDelivery | datetime:
+            nonlocal expected_session
             async with self._session_factory() as session:
                 stored = await self._require_running(session, run_id, lease_token)
                 if stored.cancel_requested:
@@ -1660,6 +1667,7 @@ class ChannelCommentService:
                     if resume_at is not None:
                         return resume_at
                 self._validate_account(account)
+                expected_session = session_fingerprint(account)
             try:
                 text = render_spintax(step.text, seed=content_key)
                 html_text = (
@@ -1815,15 +1823,35 @@ class ChannelCommentService:
             await self._defer_run(run_id, lease_token, result, reason="account_pacing")
             return
 
-    async def _mark_comment_dispatch(self, run_id: int, lease_token: str, account_id: int) -> None:
+    async def _mark_comment_dispatch(
+        self, run_id: int, lease_token: str, account_id: int, *,
+        expected_session_fingerprint: str | None = None, is_message_edit: bool = False,
+    ) -> None:
         """Persist the last cancellation check immediately before the Telegram mutation."""
-        now = utc_now()
         active_rule_ids = select(ChannelCommentRule.id).where(
             ChannelCommentRule.enabled.is_(True),
             ChannelCommentRule.approved_by_operator.is_(True),
             ChannelCommentRule.archived_at.is_(None),
         )
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
+            now = utc_now()
+            account = await session.get(Account, account_id)
+            self._validate_account(account)
+            if (
+                expected_session_fingerprint is not None
+                and session_fingerprint(account) != expected_session_fingerprint
+            ):
+                raise PermanentGatewayError(
+                    "Сессия отправителя изменилась во время подготовки комментария",
+                    code="sender_unavailable",
+                )
+            resume_at = (
+                ensure_utc(account.cooldown_until)
+                if is_message_edit else self._runner.account_resume_at(account)
+            )
+            if resume_at is not None and resume_at > now:
+                raise AccountSendDeferred(resume_at)
             changed = await session.execute(
                 update(ChannelCommentRun)
                 .where(
@@ -3686,7 +3714,7 @@ class ChannelCommentService:
             exc = ConflictError("выбранный аккаунт отсутствует или не подтверждён")
             exc.code = "sender_unavailable"  # type: ignore[attr-defined]
             raise exc
-        if account.status != AccountStatus.ACTIVE:
+        if account.status != AccountStatus.ACTIVE or account.operator_paused:
             temporary_reasons = {
                 "account_restricted",
                 "flood_escalation",

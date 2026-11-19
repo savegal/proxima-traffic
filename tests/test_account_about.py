@@ -16,7 +16,7 @@ async def test_account_profile_about_is_sent_saved_and_cleared(app, monkeypatch)
 
     requests: list[object] = []
 
-    async def fake_operation(profile_account_id: int, operation):
+    async def fake_operation(profile_account_id: int, operation, **kwargs):
         assert profile_account_id == account_id
 
         class Client:

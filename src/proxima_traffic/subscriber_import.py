@@ -118,7 +118,7 @@ def iter_subscriber_records(
                 continue
             try:
                 value = json.loads(decoded)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 import_stats.add_issue(source_name, line_number, "некорректный JSON")
                 continue
             try:

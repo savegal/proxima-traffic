@@ -1,5 +1,6 @@
 import gzip
 import io
+import sys
 
 import pytest
 
@@ -48,3 +49,23 @@ def test_truncated_gzip_has_a_clear_import_error(tmp_path):
     path.write_bytes(gzip.compress(b'{"id":12345}\n')[:-8])
     with pytest.raises(subscriber_import.SubscriberImportError, match="повреждён"):
         list(subscriber_import.iter_subscriber_records(path))
+
+
+def test_invalid_json_limits_do_not_abort_following_records(tmp_path):
+    path = tmp_path / "bad-records.jsonl"
+    depth = 10_000
+    nested = '{"id":123,"nested":' + "[" * depth + "0" + "]" * depth + "}"
+    large_integer = '{"id":' + "9" * (sys.int_info.str_digits_check_threshold + 1) + "}"
+    path.write_text(f'{nested}\n{large_integer}\n{{"id":12345}}\n', encoding="utf-8")
+
+    stats = subscriber_import.SubscriberParseStats()
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        records = list(subscriber_import.iter_subscriber_records(path, stats=stats))
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+    assert [record.telegram_user_id for record in records] == [12345]
+    assert stats.invalid == 2
+    assert [issue.reason for issue in stats.issues] == ["некорректный JSON"] * 2

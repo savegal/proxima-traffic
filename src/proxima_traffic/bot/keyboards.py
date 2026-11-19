@@ -5,13 +5,16 @@ from uuid import uuid4
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from proxima_traffic.account_state import ACCOUNT_PROTECTED_PAUSE_REASONS
 from proxima_traffic.bot.repository import (
+    TARGET_FILTER_LABELS,
     AccountGroupView,
     AccountListFilter,
     LaunchView,
     Page,
     TargetListView,
 )
+from proxima_traffic.bot.target_ui import target_status_icon
 from proxima_traffic.bot.ui import themed_keyboard
 from proxima_traffic.content import (
     MAX_ALBUM_ITEMS,
@@ -27,6 +30,8 @@ from proxima_traffic.models import (
     ProxyGroup,
     RunStatus,
     Target,
+    ensure_utc,
+    utc_now,
 )
 from proxima_traffic.proxies import ProxyPage, ProxyView
 from proxima_traffic.scheduling import BROADCAST_PROFILES, detect_broadcast_profile
@@ -58,7 +63,7 @@ def main_menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Реакции участникам", callback_data="pr:home:0"),
             ],
             [
-                InlineKeyboardButton(text="ЛС-рассылки", callback_data="dm:home"),
+                InlineKeyboardButton(text="Автоудаление", callback_data="dm:home"),
                 InlineKeyboardButton(text="Приглашения", callback_data="inv:home"),
             ],
             [
@@ -713,10 +718,18 @@ def order_target_picker(
     return builder.as_markup()
 
 
+def order_target_list_status(item: TargetListView) -> str:
+    if not item.item_count:
+        return "пустой список"
+    if item.bad_count == item.item_count:
+        return "все чаты исключены"
+    return f"{item.approved_count} чатов" if item.approved_count else "нужно включить"
+
+
 def order_target_list_picker(page: Page[TargetListView]) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for item in page.items:
-        status = f"{item.approved_count} чатов" if item.approved_count else "нужно включить"
+        status = order_target_list_status(item)
         builder.button(
             text=(
                 f"{'≡' if item.approved_count else '○'} "
@@ -761,12 +774,18 @@ def order_target_list_activation_menu(target_list_id: int) -> InlineKeyboardMark
 def order_audience_search_menu(
     kind: str,
     results: list[tuple[str, str]] | None = None,
+    *,
+    selected_count: int | None = None,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for label, callback_data in results or []:
         compact = label if len(label) <= 60 else f"{label[:57]}…"
         builder.row(InlineKeyboardButton(text=compact, callback_data=callback_data))
     if results is not None:
+        if kind == "chats" and selected_count is not None:
+            builder.row(InlineKeyboardButton(
+                text=f"✓ Готово · выбрано {selected_count}", callback_data="order:audience:done",
+            ))
         builder.row(
             InlineKeyboardButton(
                 text="⌕ Искать ещё",
@@ -976,7 +995,7 @@ def audiences_menu() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="· Отдельные чаты",
+                    text="Отдельные чаты и каналы",
                     callback_data="menu:targets:0",
                 )
             ],
@@ -1451,7 +1470,7 @@ def accounts_menu(
     for account in page.items:
         icon = _account_icon(account)
         builder.button(
-            text=f"{icon} {account.label}",
+            text=f"{icon} {_compact_button_label(account.label, 40)}",
             callback_data=(
                 f"account:view:{account.id}:{account_filter_callback_code(normalized_filter)}:"
                 f"{scope}:{page.page}"
@@ -1476,32 +1495,6 @@ def accounts_menu(
     )
     builder.row(
         InlineKeyboardButton(
-            text="⌕ Проверить сессии",
-            callback_data=f"account:check:all:{page.page}",
-        ),
-        InlineKeyboardButton(
-            text="Проверить @SpamBot",
-            callback_data=f"account:spambot:all:{page.page}",
-        ),
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="⇄ Имена",
-            callback_data="account:names:menu",
-        ),
-        InlineKeyboardButton(
-            text="Описания",
-            callback_data="account:about:bulk",
-        ),
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="Аватары",
-            callback_data="account:avatars:bulk",
-        )
-    )
-    builder.row(
-        InlineKeyboardButton(
             text="↓ Импорт",
             callback_data=f"account:import:menu:{page.page}",
         ),
@@ -1509,8 +1502,8 @@ def accounts_menu(
     )
     builder.row(
         InlineKeyboardButton(
-            text="× Удалить невалидные сессии",
-            callback_data=f"account:check:purge:ask:{page.page}",
+            text="Массовые действия",
+            callback_data=f"account:tools:{page.page}",
         )
     )
     _account_pagination(
@@ -1527,6 +1520,21 @@ def accounts_menu(
     )
     builder.row(InlineKeyboardButton(text="⌂ Главная", callback_data="menu:home"))
     return builder.as_markup()
+
+
+def account_tools_menu(page: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⌕ Проверить все сессии",
+                              callback_data=f"account:check:all:{page}")],
+        [InlineKeyboardButton(text="Проверить все в @SpamBot",
+                              callback_data=f"account:spambot:all:{page}")],
+        [InlineKeyboardButton(text="⇄ Имена", callback_data="account:names:menu"),
+         InlineKeyboardButton(text="Описания", callback_data="account:about:bulk")],
+        [InlineKeyboardButton(text="Аватары", callback_data="account:avatars:bulk")],
+        [InlineKeyboardButton(text="Очистить невалидные сессии",
+                              callback_data=f"account:check:purge:ask:{page}")],
+        [InlineKeyboardButton(text="‹ К аккаунтам", callback_data=f"menu:accounts:{page}")],
+    ])
 
 
 def account_filters_menu(
@@ -2035,19 +2043,12 @@ def account_details_menu(
     has_session = _account_source_value(account) != "none"
     protected_pause = bool(
         account.status.value != "active"
-        and getattr(account, "cooldown_reason", None)
-        in {
-            "account_dead",
-            "account_unauthorized",
-            "account_restricted",
-            "flood_escalation",
-            "flood_wait",
-            "peer_flood",
-            "spambot_temp_ban",
-            "spambot_restriction_no_expiry",
-            "spambot_restriction_unclear",
-            "spambot_permanent_ban",
-        }
+        and (
+            getattr(account, "cooldown_reason", None) in ACCOUNT_PROTECTED_PAUSE_REASONS
+            or (account.cooldown_until is not None
+                and ensure_utc(account.cooldown_until) > utc_now())
+            or not account.authorized
+        )
     )
     builder.row(
         InlineKeyboardButton(
@@ -2055,13 +2056,12 @@ def account_details_menu(
             callback_data=f"account:label:edit:{account.id}:{page}",
         )
     )
-    if groups_callback is not None:
-        builder.row(
-            InlineKeyboardButton(
-                text="Группы аккаунта",
-                callback_data=groups_callback,
-            )
+    builder.row(
+        InlineKeyboardButton(
+            text="Группы аккаунта",
+            callback_data=groups_callback or f"account:membership:{account.id}:a:all:{page}",
         )
+    )
     if has_session:
         builder.row(
             InlineKeyboardButton(
@@ -2089,6 +2089,10 @@ def account_details_menu(
                 callback_data=f"account:about:edit:{account.id}:{page}",
             ),
         )
+        builder.row(InlineKeyboardButton(
+            text="✎ Юзернейм" if account.username else "＋ Юзернейм",
+            callback_data=f"account:username:edit:{account.id}:{page}",
+        ))
     if has_session:
         proxy_button = InlineKeyboardButton(
             text="Убрать прокси" if has_proxy else "⇄ Назначить прокси",
@@ -2121,17 +2125,13 @@ def account_details_menu(
                 callback_data=f"account:proxy:rotate:{account.id}:{page}",
             )
         )
-    if has_session:
-        builder.row(
-            InlineKeyboardButton(
-                text="Стереть сессию и доступ",
-                callback_data=f"account:session:ask:{account.id}:{page}",
-            )
-        )
     builder.row(
         InlineKeyboardButton(
-            text="× Удалить запись", callback_data=f"account:delete:ask:{account.id}:{page}"
-        )
+            text="Диагностика", callback_data=f"account:diagnostics:{account.id}:{page}",
+        ),
+        InlineKeyboardButton(
+            text="Управление доступом", callback_data=f"account:manage:{account.id}:{page}",
+        ),
     )
     builder.row(
         InlineKeyboardButton(
@@ -2140,6 +2140,26 @@ def account_details_menu(
         )
     )
     return builder.as_markup()
+
+
+def account_access_menu(account: Account, page: int) -> InlineKeyboardMarkup:
+    rows = []
+    if _account_source_value(account) != "none":
+        rows.append([InlineKeyboardButton(
+            text="Стереть сессию и доступ",
+            callback_data=f"account:session:ask:{account.id}:{page}",
+        )])
+    else:
+        rows.append([InlineKeyboardButton(
+            text="↓ Импортировать сессию", callback_data=f"account:import:menu:{page}",
+        )])
+    rows.extend([
+        [InlineKeyboardButton(text="× Удалить запись",
+                              callback_data=f"account:delete:ask:{account.id}:{page}")],
+        [InlineKeyboardButton(text="‹ К аккаунту",
+                              callback_data=f"account:details:{account.id}:{page}")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def account_delete_confirmation(account_id: int, page: int) -> InlineKeyboardMarkup:
@@ -2220,6 +2240,18 @@ def account_about_confirmation(account_id: int, page: int) -> InlineKeyboardMark
             [InlineKeyboardButton(text="× Отмена", callback_data="fsm:cancel")],
         ]
     )
+
+
+def account_username_confirmation(
+    account_id: int, page: int, *, clear: bool,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="× Удалить юзернейм" if clear else "✓ Сохранить юзернейм",
+            callback_data=f"account:username:confirm:{account_id}:{page}",
+        )],
+        [InlineKeyboardButton(text="× Отмена", callback_data="fsm:cancel")],
+    ])
 
 
 def account_about_bulk_menu(
@@ -2509,6 +2541,8 @@ def _account_icon(account: Account) -> str:
     # account card can legitimately have ``status=None``. Treat that same
     # transient object as the normal active default instead of crashing the UI.
     status = getattr(account.status, "value", "active")
+    if status == "disabled":
+        return "×"
     if status != "active":
         return "Ⅱ"
     if _account_source_value(account) == "none":
@@ -2538,23 +2572,22 @@ def proxy_group_delete_confirmation(group_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def targets_menu(page: Page[Target]) -> InlineKeyboardMarkup:
+def targets_menu(page: Page[Target], *, filter_name: str = "all") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for target in page.items:
-        icon = (
-            "×"
-            if target.quality_status == "bad"
-            else "×"
-            if target.last_error_code
-            else "●"
-            if target.approved_by_operator
-            else "◇"
-        )
+        icon = target_status_icon(target)
         builder.button(
             text=f"{icon} {_compact_button_label(target.title, 54)}",
             callback_data=f"target:details:{target.id}:{page.page}",
         )
     builder.adjust(1)
+    for values in (("all", "groups", "channels"), ("enabled", "disabled", "problem"), ("unknown",)):
+        builder.row(*[
+            InlineKeyboardButton(
+                text=("✓ " if value == filter_name else "") + TARGET_FILTER_LABELS[value],
+                callback_data=f"target:list:{value}:0",
+            ) for value in values
+        ])
     builder.row(
         InlineKeyboardButton(text="＋ Добавить чат", callback_data="target:add"),
         InlineKeyboardButton(text="⌕ Найти", callback_data="search:start:targets"),
@@ -2562,17 +2595,26 @@ def targets_menu(page: Page[Target]) -> InlineKeyboardMarkup:
     if page.total:
         builder.row(
             InlineKeyboardButton(
-                text="› Включить все доступные",
-                callback_data=f"targets:bulk:approve:{page.page}",
+                text=("› Включить все доступные" if filter_name == "all"
+                      else "› Включить по фильтру"),
+                callback_data=f"targets:bulk:approve:{page.page}:{filter_name}",
             ),
             InlineKeyboardButton(
-                text="Ⅱ Выключить все",
-                callback_data=f"targets:bulk:revoke:{page.page}",
+                text="Ⅱ Выключить все" if filter_name == "all" else "Ⅱ Выключить по фильтру",
+                callback_data=f"targets:bulk:revoke:{page.page}:{filter_name}",
             ),
         )
-    _pagination(builder, "targets", page.page, page.pages)
+    if page.pages > 1:
+        builder.row(*[
+            InlineKeyboardButton(text=label, callback_data=f"target:list:{filter_name}:{number}")
+            for label, number in (("‹", max(0, page.page - 1)),
+                                  (f"{page.page + 1}/{page.pages}", page.page),
+                                  ("›", min(page.pages - 1, page.page + 1)))
+        ])
     builder.row(
-        InlineKeyboardButton(text="↻ Обновить список", callback_data=f"menu:targets:{page.page}")
+        InlineKeyboardButton(
+            text="↻ Обновить список", callback_data=f"target:list:{filter_name}:{page.page}",
+        )
     )
     builder.row(InlineKeyboardButton(text="‹ К чатам и спискам", callback_data="audiences:home"))
     return builder.as_markup()
@@ -3297,45 +3339,42 @@ def target_list_details_menu(
     target_list: TargetListView,
     page: int,
 ) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Чаты этого списка",
-                    callback_data=f"tlv:{target_list.id}:{page}:0",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✎ Переименовать список",
-                    callback_data=f"targetlist:rename:{target_list.id}:{page}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="› Использовать все чаты",
-                    callback_data=f"targetlist:approve:{target_list.id}:{page}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Ⅱ Не использовать все чаты",
-                    callback_data=f"targetlist:revoke:{target_list.id}:{page}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="× Удалить список",
-                    callback_data=f"targetlist:delete:ask:{target_list.id}:{page}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="‹ К спискам чатов", callback_data=f"menu:targetlists:{page}"
-                )
-            ],
-        ]
-    )
+    rows = [[InlineKeyboardButton(
+        text=f"Чаты списка · {target_list.item_count}",
+        callback_data=f"tlv:{target_list.id}:{page}:0",
+    )]]
+    import_export = [InlineKeyboardButton(
+        text="＋ Добавить чаты", callback_data=f"targetlist:append:{target_list.id}:{page}",
+    )]
+    if target_list.item_count:
+        import_export.append(InlineKeyboardButton(
+            text="↓ Скачать TXT", callback_data=f"targetlist:export:{target_list.id}:{page}",
+        ))
+    rows.append(import_export)
+    if target_list.approved_count:
+        rows.append([InlineKeyboardButton(
+            text=f"＋ Создать заказ · {target_list.approved_count} чатов",
+            callback_data=f"targetlist:order:{target_list.id}:{page}",
+        )])
+    if target_list.disabled_count:
+        rows.append([InlineKeyboardButton(
+            text="› Включить доступные чаты",
+            callback_data=f"targetlist:approve:{target_list.id}:{page}",
+        )])
+    if target_list.approved_count:
+        rows.append([InlineKeyboardButton(
+            text="Ⅱ Выключить все чаты",
+            callback_data=f"targetlist:revoke:{target_list.id}:{page}",
+        )])
+    rows.extend([
+        [InlineKeyboardButton(
+            text="✎ Переименовать", callback_data=f"targetlist:rename:{target_list.id}:{page}",
+        ), InlineKeyboardButton(
+            text="× Удалить список", callback_data=f"targetlist:delete:ask:{target_list.id}:{page}",
+        )],
+        [InlineKeyboardButton(text="‹ К спискам чатов", callback_data=f"menu:targetlists:{page}")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def target_list_targets_menu(
@@ -3353,6 +3392,8 @@ def target_list_targets_menu(
         "disabled": target_list.disabled_count if target_list is not None else None,
         "bad": target_list.bad_count if target_list is not None else None,
         "problem": target_list.problem_count if target_list is not None else None,
+        "groups": None,
+        "channels": None,
     }
 
     def filter_button(value: str, label: str) -> InlineKeyboardButton:
@@ -3372,21 +3413,24 @@ def target_list_targets_menu(
         filter_button("bad", "× Исключённые"),
         filter_button("problem", "× Ошибки"),
     )
-    if target_list is not None:
+    builder.row(filter_button("groups", "Группы"), filter_button("channels", "Каналы"))
+    if target_list is not None and page.total:
         all_chats_buttons: list[InlineKeyboardButton] = []
-        if target_list.disabled_count:
+        if target_list.disabled_count and filter_name not in {"enabled", "bad"}:
             all_chats_buttons.append(
                 InlineKeyboardButton(
-                    text="› Включить все доступные",
+                    text=("› Включить весь список" if filter_name == "all"
+                          else "› Включить по фильтру"),
                     callback_data=(
                         f"tlall:approve:{target_list_id}:{list_page}:{filter_name}:{page.page}"
                     ),
                 )
             )
-        if target_list.approved_count:
+        if target_list.approved_count and filter_name not in {"disabled", "bad"}:
             all_chats_buttons.append(
                 InlineKeyboardButton(
-                    text="Ⅱ Выключить все",
+                    text=("Ⅱ Выключить весь список" if filter_name == "all"
+                          else "Ⅱ Выключить по фильтру"),
                     callback_data=(
                         f"tlall:revoke:{target_list_id}:{list_page}:{filter_name}:{page.page}"
                     ),
@@ -3395,15 +3439,7 @@ def target_list_targets_menu(
         if all_chats_buttons:
             builder.row(*all_chats_buttons)
     for target in page.items:
-        icon = (
-            "×"
-            if target.quality_status == "bad"
-            else "×"
-            if target.last_error_code
-            else "●"
-            if target.approved_by_operator
-            else "◇"
-        )
+        icon = target_status_icon(target)
         builder.row(
             InlineKeyboardButton(
                 text=f"{icon} {_compact_button_label(target.title, 54)}",
@@ -3436,8 +3472,8 @@ def target_list_targets_menu(
             builder.row(*bulk_buttons)
     builder.row(
         InlineKeyboardButton(
-            text="⌕ Найти чат в базе",
-            callback_data=f"tls:{target_list_id}:{list_page}",
+            text="⌕ Найти чат в списке",
+            callback_data=f"tls:{target_list_id}:{list_page}:{filter_name}:{page.page}",
         )
     )
     if page.pages > 1:

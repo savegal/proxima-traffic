@@ -13,6 +13,7 @@ from proxima_traffic.bot.middleware import (
     CleanFsmInputMiddleware,
     ControlEventIsolation,
     DraftMediaCleanupMiddleware,
+    DraftPanelGuardMiddleware,
     PanelContextMiddleware,
 )
 
@@ -37,6 +38,7 @@ def create_dispatcher(
     dispatcher.message.middleware(CleanFsmInputMiddleware())
     dispatcher.message.middleware(DraftMediaCleanupMiddleware())
     dispatcher.message.middleware(BulkAvatarDraftCleanupMiddleware())
+    dispatcher.callback_query.middleware(DraftPanelGuardMiddleware())
     dispatcher.callback_query.middleware(PanelContextMiddleware())
     dispatcher.callback_query.middleware(DraftMediaCleanupMiddleware())
     dispatcher.callback_query.middleware(BulkAvatarDraftCleanupMiddleware())

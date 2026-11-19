@@ -151,9 +151,11 @@ async def test_an_obsolete_story_claim_cannot_dispatch(story_case, monkeypatch):
 async def test_story_account_lease_loss_is_not_automatically_replayed(story_case, monkeypatch):
     c = story_case
     campaign = await c.create()
-    dispatch = AsyncMock(
-        side_effect=TemporaryGatewayError("lease lost", code="account_operation_lease_lost")
-    )
+    async def lose_lease(**kwargs):
+        await kwargs["before_send"]()
+        raise TemporaryGatewayError("lease lost", code="account_operation_lease_lost")
+
+    dispatch = AsyncMock(side_effect=lose_lease)
     monkeypatch.setattr(c.gateway, c.method, dispatch)
     worker = c.worker()
     assert await worker._process_next_task()
@@ -226,6 +228,7 @@ async def test_expired_execution_never_republishes_and_old_owner_cannot_write(st
             .where(c.Task.id == task.id)
             .values(
                 lease_until=utc_now() - timedelta(seconds=1),
+                dispatch_started_at=utc_now(),
             )
         )
         await session.commit()
@@ -365,6 +368,7 @@ async def test_cancellation_is_persisted_without_replaying(story_case, monkeypat
     entered = asyncio.Event()
 
     async def block(**kwargs):
+        await kwargs["before_send"]()
         entered.set()
         await asyncio.Event().wait()
 
@@ -420,6 +424,8 @@ def live_gateway(tmp_path, *, failure=None, no_update=False, before_rpc=None):
     account = Account(id=1, label="test")
     recipient = DirectRecipient(telegram_user_id=5000, username="alice")
     requests = []
+    sent_story = None
+    sent_reaction = None
 
     class Client:
         async def get_me(self):
@@ -432,14 +438,27 @@ def live_gateway(tmp_path, *, failure=None, no_update=False, before_rpc=None):
             return types.InputPeerUser(5000, 1)
 
         async def __call__(self, request):
+            nonlocal sent_story, sent_reaction
             requests.append(request)
             if before_rpc is not None:
                 await before_rpc(request)
             if failure and isinstance(request, failure[0]):
                 raise failure[1]
+            if isinstance(request, functions.help.GetAppConfigRequest):
+                return SimpleNamespace(config=types.JsonObject([
+                    types.JsonObjectValue("stories_entities", types.JsonString("enabled")),
+                    types.JsonObjectValue(
+                        "story_caption_length_limit_default", types.JsonNumber(200)
+                    ),
+                    types.JsonObjectValue(
+                        "story_caption_length_limit_premium", types.JsonNumber(2048)
+                    ),
+                    types.JsonObjectValue("stories_area_url_max", types.JsonNumber(3)),
+                ]))
             if isinstance(request, functions.stories.CanSendStoryRequest):
                 return SimpleNamespace(count_remains=3)
             if isinstance(request, functions.stories.SendStoryRequest):
+                sent_story = request
                 updates = (
                     [] if no_update else [types.UpdateStoryID(id=42, random_id=request.random_id)]
                 )
@@ -455,6 +474,18 @@ def live_gateway(tmp_path, *, failure=None, no_update=False, before_rpc=None):
                     for i in (4, 5, 6)
                 ]
                 return SimpleNamespace(stories=SimpleNamespace(stories=stories))
+            if isinstance(request, functions.stories.SendReactionRequest):
+                sent_reaction = request.reaction
+                return SimpleNamespace(updates=[])
+            if isinstance(request, functions.stories.GetStoriesByIDRequest):
+                return SimpleNamespace(stories=[types.StoryItem(
+                    id=story_id, date=utc_now(), expire_date=utc_now() + timedelta(hours=1),
+                    media=types.MessageMediaPhoto(), public=True,
+                    caption=sent_story.caption if sent_story else None,
+                    entities=sent_story.entities if sent_story else None,
+                    media_areas=sent_story.media_areas if sent_story else None,
+                    sent_reaction=sent_reaction,
+                ) for story_id in request.id])
             if isinstance(request, functions.stories.ReadStoriesRequest):
                 return [request.max_id]
             return True
@@ -725,7 +756,10 @@ async def test_daily_limit_cannot_be_reset_by_creating_another_campaign(story_ca
 async def test_story_name_wizards_use_paginated_ready_list_api():
     for handler in (process_story_name, handle_story_viewer_name_input):
         message = SimpleNamespace(text="Campaign", answer=AsyncMock())
-        state = SimpleNamespace(update_data=AsyncMock(), set_state=AsyncMock())
+        state = SimpleNamespace(
+            update_data=AsyncMock(), set_state=AsyncMock(),
+            get_data=AsyncMock(return_value={}), get_state=AsyncMock(return_value=None),
+        )
 
         async def ready_lists(page, page_size):
             assert (page, page_size) == (0, 20)

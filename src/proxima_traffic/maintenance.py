@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -19,29 +19,11 @@ from proxima_traffic.migration_config import migration_config
 from proxima_traffic.models import Base
 
 SQLITE_PREFIX = "sqlite+aiosqlite:///"
-REQUIRED_SEEDED_ROW_COUNTS = {"mention_blacklist_entries": 1057}
 REQUIRED_TABLES = frozenset((*Base.metadata.tables, "alembic_version"))
 REQUIRED_COLUMNS = {
     table_name: frozenset(column.name for column in table.columns)
     for table_name, table in Base.metadata.tables.items()
 }
-
-
-def _missing_seed_data(
-    connection: sqlite3.Connection,
-    tables: set[str],
-) -> list[str]:
-    missing: list[str] = []
-    for table_name, minimum_row_count in REQUIRED_SEEDED_ROW_COUNTS.items():
-        count = 0
-        if table_name in tables:
-            row = connection.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
-            count = int(row[0]) if row else 0
-        if count < minimum_row_count:
-            missing.append(
-                f"{table_name}: expected at least {minimum_row_count} rows, found {count}"
-            )
-    return missing
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +37,8 @@ class DoctorReport:
     migration_current: bool
     missing_tables: list[str]
     missing_columns: list[str]
-    missing_seed_data: list[str]
+    # Retain the field for consumers of proxima-doctor's JSON reports.
+    missing_seed_data: list[str] = field(default_factory=list)
 
     @property
     def healthy(self) -> bool:
@@ -199,10 +182,18 @@ def create_clean_database(
     copied_rows: dict[str, int] = {}
     with sqlite3.connect(source_path) as source, sqlite3.connect(destination) as target:
         source.row_factory = sqlite3.Row
+        source.execute("BEGIN")
         revision_row = source.execute("SELECT version_num FROM alembic_version").fetchone()
         if revision_row is None or not isinstance(revision_row[0], str):
             raise ValueError("source database has no Alembic revision")
-        for table_name in ("accounts", "proxy_groups", "proxy_endpoints", "proxy_assignments"):
+        for table_name in (
+            "accounts",
+            "proxy_groups",
+            "proxy_endpoints",
+            "proxy_assignments",
+            "mention_blacklist_entries",
+            "mention_blacklist_usernames",
+        ):
             copied_rows[table_name] = _copy_sqlite_table(source, target, table_name)
         copied_rows["targets"] = _copy_targets_as_standalone_chats(source, target)
         target.commit()
@@ -471,7 +462,6 @@ def inspect_sqlite(database_url: str) -> DoctorReport:
             False,
             sorted(REQUIRED_TABLES),
             [],
-            sorted(REQUIRED_SEEDED_ROW_COUNTS),
         )
     with sqlite3.connect(path) as connection:
         integrity_row = connection.execute("PRAGMA integrity_check").fetchone()
@@ -491,7 +481,6 @@ def inspect_sqlite(database_url: str) -> DoctorReport:
                 continue
             present = {str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
             missing_columns.extend(f"{table}.{column}" for column in sorted(required - present))
-        missing_seed_data = _missing_seed_data(connection, tables)
     return DoctorReport(
         database_path=str(path),
         exists=True,
@@ -502,7 +491,6 @@ def inspect_sqlite(database_url: str) -> DoctorReport:
         migration_current=revision == expected_revision,
         missing_tables=sorted(REQUIRED_TABLES - tables),
         missing_columns=sorted(missing_columns),
-        missing_seed_data=missing_seed_data,
     )
 
 
@@ -556,7 +544,7 @@ def media_gc_command() -> None:
 
 def clean_database_command() -> None:
     parser = argparse.ArgumentParser(
-        description="Create a clean DB with accounts, proxies and chats only."
+        description="Create a clean DB retaining accounts, proxies, chats and the stop-list."
     )
     parser.add_argument("--destination", required=True, help="Path for the new SQLite database")
     arguments = parser.parse_args()

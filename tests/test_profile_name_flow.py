@@ -43,7 +43,7 @@ async def test_catalogue_preview_and_apply_updates_only_reviewed_accounts(
         await session.commit()
     sent = {}
 
-    async def profile_operation(account_id, operation):
+    async def profile_operation(account_id, operation, **kwargs):
         class Client:
             async def __call__(self, request):
                 assert isinstance(request, functions.account.UpdateProfileRequest)

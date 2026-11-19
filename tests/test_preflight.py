@@ -141,7 +141,8 @@ async def test_preflight_reports_completed_accounts_and_pairs(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_preflight_replaces_legacy_chat_alias_with_telegram_title(tmp_path) -> None:
+@pytest.mark.parametrize("can_send", [True, False])
+async def test_preflight_replaces_legacy_chat_alias_with_telegram_title(tmp_path, can_send) -> None:
     database = Database(f"sqlite+aiosqlite:///{tmp_path / 'preflight-title.db'}")
     await database.create_schema()
     campaign_id, _, target_id = await _campaign(database, suffix="title")
@@ -154,9 +155,10 @@ async def test_preflight_replaces_legacy_chat_alias_with_telegram_title(tmp_path
     gateway = ReadinessGateway(
         TargetReadiness(
             membership_status=MembershipStatus.MEMBER,
-            can_send=True,
+            can_send=can_send,
             checked_at=utc_now(),
             telegram_title="Настоящее название Telegram",
+            telegram_chat_type="channel",
         )
     )
     await PreflightService(database.session_factory, gateway).inspect_campaign(campaign_id)
@@ -165,6 +167,7 @@ async def test_preflight_replaces_legacy_chat_alias_with_telegram_title(tmp_path
         target = await session.get(Target, target_id)
         assert target is not None
         assert target.title == "Настоящее название Telegram"
+        assert target.chat_type == "channel"
     await database.dispose()
 
 

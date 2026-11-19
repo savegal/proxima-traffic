@@ -13,17 +13,28 @@ RESERVED_PATHS = {
     "addemoji",
     "addlist",
     "addstickers",
+    "addstyle",
+    "addtheme",
     "apps",
+    "auction",
+    "auth",
+    "boost",
+    "call",
     "c",
     "confirmphone",
+    "contact",
     "faq",
     "iv",
+    "giftcode",
+    "invoice",
     "joinchat",
     "login",
+    "nft",
     "proxy",
     "setlanguage",
     "share",
     "socks",
+    "web",
 }
 
 
@@ -80,16 +91,30 @@ def parse_target_reference(value: str) -> ParsedTargetReference:
         raise TargetReferenceError("ссылка длиннее 512 символов")
 
     if NUMERIC_CHAT_PATTERN.fullmatch(raw):
+        if int(raw) < -(2**63):
+            raise TargetReferenceError("chat ID выходит за допустимый диапазон")
         return ParsedTargetReference(raw, raw, TargetReferenceKind.NUMERIC_CHAT_ID)
     if raw.isdigit():
         raise TargetReferenceError("числовой chat ID группы должен быть отрицательным")
     if raw.startswith("@"):
         return _public_username(raw[1:], raw)
 
-    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    try:
+        parsed = urlsplit(raw if "://" in raw or raw.lower().startswith("tg:") else f"https://{raw}")
+        _ = parsed.port
+    except ValueError as exc:
+        raise TargetReferenceError("некорректная Telegram-ссылка") from exc
+    if parsed.username is not None or parsed.password is not None:
+        raise TargetReferenceError("Telegram-ссылка не должна содержать логин или пароль")
     if parsed.scheme.lower() == "tg":
         return _parse_tg_link(parsed, raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise TargetReferenceError("поддерживаются только HTTP(S) и tg-ссылки Telegram")
     host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host.endswith(".t.me"):
+        username = host.removesuffix(".t.me")
+        if username not in RESERVED_PATHS:
+            return _public_username(username, raw)
     if host not in TELEGRAM_HOSTS:
         raise TargetReferenceError("поддерживаются только Telegram-ссылки, @username и chat ID")
     path = parsed.path.strip("/")
@@ -117,6 +142,8 @@ def parse_target_reference(value: str) -> ParsedTargetReference:
         return _private_invite(raw, parts[1])
     if head.startswith("+"):
         slug = head[1:]
+        if slug.isdecimal():
+            raise TargetReferenceError("это ссылка на телефон пользователя, а не на чат")
         if len(parts) != 1 or not SLUG_PATTERN.fullmatch(slug):
             raise TargetReferenceError("некорректная приватная invite-ссылка")
         return _private_invite(raw, slug)
@@ -181,6 +208,8 @@ def _private_invite(original: str, slug: str) -> ParsedTargetReference:
 def _parse_tg_link(parsed: SplitResult, original: str) -> ParsedTargetReference:
     host = (parsed.netloc or parsed.path).lower()
     query = parse_qs(parsed.query)
+    if any(len(values) != 1 for values in query.values()):
+        raise TargetReferenceError("в Telegram-ссылке повторяются параметры")
     if host == "resolve":
         domain = (query.get("domain") or [""])[0]
         return _public_username(domain, original)

@@ -8,6 +8,7 @@ from math import ceil
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from proxima_traffic.bot.subscriber_overview_ui import SUBSCRIBER_OVERVIEW_CALLBACK
 from proxima_traffic.bot.ui import (
     page_summary,
     screen_title,
@@ -15,6 +16,7 @@ from proxima_traffic.bot.ui import (
     themed_keyboard,
     wizard_title,
 )
+from proxima_traffic.direct_actions import account_has_spambot_restriction
 from proxima_traffic.failure_policy import failure_hint, failure_label
 from proxima_traffic.models import (
     Account,
@@ -154,6 +156,7 @@ def invite_segment_text(item: SubscriberList) -> str:
         f"Все: <b>{item.member_count:,}</b>\n"
         f"☆ Premium: <b>{item.premium_count:,}</b>\n"
         f"Обычные: <b>{item.non_premium_count:,}</b>\n"
+        f"С @username: <b>{item.username_count:,}</b>\n"
         "Статус Premium неизвестен: "
         f"<b>{max(0, item.member_count - item.premium_count - item.non_premium_count):,}</b>\n"
         "«Все» включает людей с неизвестным статусом."
@@ -218,9 +221,16 @@ def invite_cooldown_menu() -> InlineKeyboardMarkup:
     )
 
 
-def invite_account_picker_text(selected_count: int, total: int, page: int, page_size: int) -> str:
+def invite_account_picker_text(
+    selected_count: int,
+    total: int,
+    page: int,
+    page_size: int,
+    *,
+    restricted_count: int = 0,
+) -> str:
     pages = max(1, ceil(total / page_size))
-    return (
+    text = (
         _invite_wizard_title(6) + "\n\n"
         f"{section('Выберите аккаунты-администраторы')}\n"
         f"Выбрано: <b>{selected_count}</b> из <b>{total}</b>\n"
@@ -232,6 +242,12 @@ def invite_account_picker_text(selected_count: int, total: int, page: int, page_
         "Перед запуском сервис проверит права каждого аккаунта без их изменения. "
         "Неготовые будут показаны с причиной и не остановят готовые аккаунты."
     )
+    if restricted_count > 0:
+        text += (
+            f"\n\n⚠️ <b>Внимание:</b> {restricted_count} аккаунт(ов) имеют спамблок Telegram "
+            "(отмечены ⛔). Приглашения с них будут отклонены. Выбирайте аккаунты без ограничений."
+        )
+    return text
 
 
 def _account_picker_label(account: Account) -> str:
@@ -247,11 +263,13 @@ def invite_account_picker(
     rows: list[list[InlineKeyboardButton]] = []
     for account in accounts[start : start + page_size]:
         marker = "✓" if account.id in selected_ids else "○"
-        label = _account_picker_label(account)[:52]
+        badge = " ⛔ [Спамблок]" if account_has_spambot_restriction(account) else ""
+        label = _account_picker_label(account)[: (38 if badge else 52)]
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{marker} {label}", callback_data=f"inv:new:account:{account.id}"
+                    text=f"{marker} {label}{badge}",
+                    callback_data=f"inv:new:account:{account.id}",
                 )
             ]
         )
@@ -435,7 +453,32 @@ def invite_campaign_details_menu(campaign_id: int, page: int) -> InlineKeyboardM
                     text="› Запустить", callback_data=f"inv:campaignrun:{campaign_id}:{page}"
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="× Удалить / архивировать",
+                    callback_data=f"inv:campdel:{campaign_id}:{page}",
+                )
+            ],
             [InlineKeyboardButton(text="‹ К приглашениям", callback_data=f"inv:campaigns:{page}")],
+        ]
+    )
+
+
+def invite_campaign_delete_menu(campaign_id: int, page: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="× Да, убрать задачу",
+                    callback_data=f"inv:campdelok:{campaign_id}:{page}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="‹ Отмена",
+                    callback_data=f"inv:campaign:{campaign_id}:{page}",
+                )
+            ],
         ]
     )
 
@@ -718,6 +761,9 @@ def invite_launch_details_menu(view: SubscriberInviteLaunchView, page: int) -> I
                     text="↻ Обновить", callback_data=f"inv:launchview:{view.launch.id}:{page}"
                 )
             ],
+            [InlineKeyboardButton(
+                text="Результаты по базе", callback_data=SUBSCRIBER_OVERVIEW_CALLBACK,
+            )],
             [InlineKeyboardButton(text="‹ К запускам", callback_data=f"inv:launches:{page}")],
         ]
     )

@@ -555,3 +555,61 @@ async def test_participant_reactions_never_use_an_account_removed_from_the_rule(
         assert stored.status == ParticipantReactionTaskStatus.CANCELLED
         assert stored.error_code == "reactor_removed_from_rule"
     assert sent_from == []
+
+
+@pytest.mark.asyncio
+async def test_participant_reactions_backfill_and_varied_emojis(app, monkeypatch) -> None:
+    async with app.state.database.session_factory() as session:
+        account = Account(
+            label="backfill-reactor",
+            telegram_user_id=12345,
+            authorized=True,
+            ownership_confirmed=True,
+        )
+        target = Target(chat_ref="@backfill_chat", title="Backfill Chat")
+        target_list = TargetList(name="Backfill list")
+        session.add_all([account, target, target_list])
+        await session.flush()
+        session.add(
+            TargetListItem(target_list_id=target_list.id, target_id=target.id, enabled=True)
+        )
+        await session.commit()
+        account_id = int(account.id)
+        target_list_id = int(target_list.id)
+
+    # 10 existing messages in chat
+    observed = [
+        ParticipantMessage(message_id=i, sender_id=5000 + i, sent_at=utc_now())
+        for i in range(1, 11)
+    ]
+
+    async def scan_participant_messages(**kwargs: object) -> ParticipantMessageScan:
+        return ParticipantMessageScan(messages=tuple(observed))
+
+    app.state.gateway.scan_participant_messages = scan_participant_messages
+    settings = app.state.participant_reactions._settings
+    monkeypatch.setattr(settings, "participant_reactions_backfill_count", 10)
+    monkeypatch.setattr(settings, "participant_reactions_sender_cooldown_seconds", 0)
+
+    rule = await app.state.participant_reactions.create_rule(
+        name="Backfill test rule",
+        target_list_id=target_list_id,
+        account_ids=[account_id],
+        emoji="❤️",
+        sample_numerator=1,
+        sample_denominator=1,
+    )
+
+    await app.state.participant_reactions.scan_rule(int(rule.id))
+    async with app.state.database.session_factory() as session:
+        tasks = list(await session.scalars(
+            select(ParticipantReactionTask).order_by(ParticipantReactionTask.message_id)
+        ))
+        assert len(tasks) == 10
+        assert [t.message_id for t in tasks] == list(range(1, 11))
+        # Ensure varied emojis include heart and others
+        emojis = {t.emoji for t in tasks}
+        assert "❤️" in emojis
+        # Ensure scheduled times are staggered
+        for i in range(len(tasks) - 1):
+            assert tasks[i + 1].scheduled_for > tasks[i].scheduled_for

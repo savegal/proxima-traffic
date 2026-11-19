@@ -176,3 +176,21 @@ def test_navigation_detection_does_not_merge_named_actions() -> None:
     assert [button.callback_data for row in rendered.inline_keyboard for button in row] == [
         button.callback_data for button in source.inline_keyboard[0]
     ]
+
+
+def test_story_navigation_and_confirmation_share_the_panel_theme() -> None:
+    source = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="« Главное меню", callback_data="menu:home")],
+        [InlineKeyboardButton(text="« Отмена", callback_data="story_view:cancel")],
+        [InlineKeyboardButton(text="＋ Просмотр", callback_data="story_view:new")],
+        [InlineKeyboardButton(text="Запустить", callback_data="story_view:launch")],
+    ])
+    rendered = polish_markup(source)
+    buttons = [row[0] for row in rendered.inline_keyboard]
+    assert [button.text for button in buttons[:2]] == ["⌂ Главная", "× Отменить"]
+    if "style" in InlineKeyboardButton.model_fields:
+        assert [button.style for button in buttons[2:]] == ["primary", "success"]
+    assert [button.callback_data for button in buttons] == [
+        row[0].callback_data for row in source.inline_keyboard
+    ]
+    assert polish_markup(rendered) == rendered

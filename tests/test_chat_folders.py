@@ -49,6 +49,12 @@ async def test_folder_preview_imports_only_accessible_writable_groups() -> None:
     public_group = _channel(101, "Public group", megagroup=True, username="PublicRoom")
     private_group = _channel(102, "Private group", megagroup=True)
     broadcast = _channel(103, "News channel", broadcast=True, username="NewsFeed")
+    writable_channel = _channel(106, "Own news", broadcast=True, username="OwnNews")
+    writable_channel.admin_rights = types.ChatAdminRights(post_messages=True)
+    owned_channel = _channel(107, "Owned channel", broadcast=True, username="OwnedNews")
+    owned_channel.creator = True
+    reader_admin = _channel(108, "Reader admin", broadcast=True, username="ReadOnlyNews")
+    reader_admin.admin_rights = types.ChatAdminRights(delete_messages=True)
     restricted = _channel(
         104,
         "Read-only group",
@@ -64,7 +70,10 @@ async def test_folder_preview_imports_only_accessible_writable_groups() -> None:
         title="Unavailable group",
         megagroup=True,
     )
-    chats = [public_group, private_group, broadcast, restricted, inaccessible]
+    chats = [
+        public_group, private_group, broadcast, restricted, inaccessible,
+        writable_channel, owned_channel, reader_admin,
+    ]
     peers = [types.PeerChannel(chat.id) for chat in chats]
     result = types.chatlists.ChatlistInvite(
         title=types.TextWithEntities("Work rooms", []),
@@ -98,7 +107,8 @@ async def test_folder_preview_imports_only_accessible_writable_groups() -> None:
     ]
     assert preview.importable_groups[0].chat_ref == "@publicroom"
     assert preview.importable_groups[1].chat_ref == str(utils.get_peer_id(private_group))
-    assert preview.skipped_channels == 1
+    assert [entry.title for entry in preview.importable_channels] == ["Own news", "Owned channel"]
+    assert preview.skipped_channels == 2
     assert preview.restricted_groups == 1
     assert preview.inaccessible == 1
 

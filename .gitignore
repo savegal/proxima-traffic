@@ -7,6 +7,7 @@ __pycache__/
 *.sqlite3
 *.db
 data/
+/blacklist_ids_export.txt
 backups/
 logs/
 .audit-doctor-repro.db

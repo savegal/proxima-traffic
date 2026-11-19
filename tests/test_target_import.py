@@ -91,3 +91,32 @@ def test_target_parser_rejects_non_chat_links(value: str) -> None:
 def test_target_parser_rejects_positive_numeric_user_id() -> None:
     with pytest.raises(TargetReferenceError, match="отрицательным"):
         parse_target_reference("123456789")
+
+
+@pytest.mark.parametrize("source", [
+    "tg:resolve?domain=My_Channel",
+    "https://My_Channel.t.me/42",
+    "my_channel.t.me",
+    "https://t.me/My_Channel/42?single",
+])
+def test_chat_link_variants_have_one_identity(source: str) -> None:
+    assert parse_target_reference(source).canonical == "@my_channel"
+
+
+@pytest.mark.parametrize("source", [
+    "https://t.me/+12345678901",
+    "https://t.me/contact/Abc123",
+    "https://t.me/giftcode/Abc123",
+    "https://t.me/boost/My_Channel",
+    "https://t.me/invoice/Abc123",
+    "https://t.me/auth?token=123",
+    "https://user:password@t.me/My_Channel",
+    "https://t.me:invalid/My_Channel",
+    "https://[invalid/My_Channel",
+    "ftp://t.me/My_Channel",
+    "tg://resolve?domain=My_Channel&domain=Other_Channel",
+    "-9223372036854775809",
+])
+def test_non_chat_and_malformed_links_fail_as_validation_errors(source: str) -> None:
+    with pytest.raises(TargetReferenceError):
+        parse_target_reference(source)

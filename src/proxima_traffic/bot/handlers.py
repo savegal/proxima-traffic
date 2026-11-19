@@ -36,6 +36,7 @@ from proxima_traffic.accounts import (
     AccountProfileError,
     AccountService,
     ChatFolderError,
+    normalize_profile_username,
 )
 from proxima_traffic.blacklist_import import (
     MAX_BLACKLIST_IMPORT_BYTES,
@@ -43,6 +44,7 @@ from proxima_traffic.blacklist_import import (
     parse_blacklist_import,
 )
 from proxima_traffic.blacklist_parser import ChatBlacklistParser
+from proxima_traffic.bot.account_navigation import account_list_return, preserve_account_navigation
 from proxima_traffic.bot.channel_comment_ui import (
     channel_comment_account_ids,
     channel_comment_account_picker,
@@ -77,6 +79,7 @@ from proxima_traffic.bot.direct_message_ui import (
     direct_blacklist_text,
     direct_campaign_confirmation_menu,
     direct_campaign_confirmation_text,
+    direct_campaign_delete_menu,
     direct_campaign_details_menu,
     direct_campaigns_menu,
     direct_campaigns_text,
@@ -111,6 +114,7 @@ from proxima_traffic.bot.keyboards import (
     account_about_bulk_menu,
     account_about_bulk_result_menu,
     account_about_confirmation,
+    account_access_menu,
     account_avatar_delete_confirmation,
     account_avatar_menu,
     account_browse_data,
@@ -141,6 +145,8 @@ from proxima_traffic.bot.keyboards import (
     account_picker,
     account_profile_scope_menu,
     account_session_clear_confirmation,
+    account_tools_menu,
+    account_username_confirmation,
     accounts_menu,
     audiences_menu,
     audit_menu,
@@ -204,6 +210,7 @@ from proxima_traffic.bot.keyboards import (
     order_spread_presets,
     order_target_list_activation_menu,
     order_target_list_picker,
+    order_target_list_status,
     order_target_picker,
     order_type_menu,
     order_visibility_presets,
@@ -248,6 +255,7 @@ from proxima_traffic.bot.middleware import (
 from proxima_traffic.bot.panel import (
     answer_panel_input,
     current_panel_state,
+    edit_panel_message,
     remember_recovered_panel,
     screen_is_uneditable,
 )
@@ -266,6 +274,7 @@ from proxima_traffic.bot.participant_reaction_ui import (
     participant_reactions_text,
 )
 from proxima_traffic.bot.recipient_report_ui import (
+    recipient_blacklist_menu,
     recipient_report_menu,
     recipient_report_text,
     report_callback,
@@ -341,6 +350,7 @@ from proxima_traffic.bot.states import (
     AccountImportState,
     AccountLabelEditState,
     AccountNameEditState,
+    AccountUsernameEditState,
     CampaignContentEditState,
     CampaignCreateState,
     CampaignEditState,
@@ -385,6 +395,7 @@ from proxima_traffic.bot.subscriber_invite_ui import (
     invite_admin_setup_confirm_text,
     invite_admin_setup_progress_text,
     invite_campaign_confirmation_menu,
+    invite_campaign_delete_menu,
     invite_campaign_details_menu,
     invite_campaign_text,
     invite_campaigns_menu,
@@ -405,6 +416,12 @@ from proxima_traffic.bot.subscriber_invite_ui import (
     subscriber_invites_home_menu,
     subscriber_invites_home_text,
 )
+from proxima_traffic.bot.subscriber_overview_ui import (
+    subscriber_overview_menu,
+    subscriber_overview_text,
+)
+from proxima_traffic.bot.target_navigation import preserve_target_navigation, target_list_return
+from proxima_traffic.bot.target_ui import target_status_icon
 from proxima_traffic.bot.ui import fit_panel_text, polish_markup, screen_title, section
 from proxima_traffic.channel_comments import ChannelCommentService
 from proxima_traffic.config import Settings
@@ -421,7 +438,12 @@ from proxima_traffic.content import (
     validate_telegram_text,
 )
 from proxima_traffic.dialogues import DialogueStep, parse_dialogue_steps
-from proxima_traffic.direct_actions import AUTO_DELETE_PERIODS, DIRECT_SERVICE_ACTIONS
+from proxima_traffic.direct_actions import (
+    AUTO_DELETE_PERIODS,
+    DIRECT_SERVICE_ACTIONS,
+    account_has_spambot_restriction,
+    service_sender_unavailable_reason,
+)
 from proxima_traffic.direct_messages import (
     PRIMARY_SUBSCRIBER_LIST_NAME,
     DirectMessageService,
@@ -450,6 +472,7 @@ from proxima_traffic.profile_names import (
     available_profile_name_capacity,
     generate_profile_names,
 )
+from proxima_traffic.profile_text import validate_profile_about
 from proxima_traffic.proxies import (
     ProxyFilter,
     ProxyInputError,
@@ -478,6 +501,7 @@ from proxima_traffic.subscriber_invites import (
     SubscriberInviteService,
     normalize_invite_destination_ref,
 )
+from proxima_traffic.subscriber_overview import OverviewMode
 from proxima_traffic.target_import import (
     TargetReferenceError,
     TargetReferenceKind,
@@ -703,9 +727,45 @@ async def cancel_fsm(
     repository: AdminRepository,
     settings: Settings,
     worker_supervisor: WorkerSupervisor,
+    account_service: AccountService | None = None,
+    proxy_service: ProxyService | None = None,
 ) -> None:
     await _safe_callback_answer(callback, "Отменено")
+    data = await state.get_data()
     await state.clear()
+    account_id = data.get("profile_account_id") or data.get("label_account_id")
+    if account_id and account_service is not None and proxy_service is not None:
+        await _show_account_details(
+            callback, account_service, proxy_service, int(account_id),
+            int(data.get("profile_page") or data.get("label_page") or 0),
+            back_callback=data.get("account_list_return"),
+            banner="Ввод отменён.\n\n",
+        )
+        return
+    if return_to := data.get("account_list_return"):
+        account_filter, group_id, page = _account_scope_from_callback(
+            str(return_to).split(":"), filter_index=2, group_index=3, page_index=4,
+        )
+        await _show_accounts(
+            callback, repository, page, account_filter=account_filter, group_id=group_id,
+        )
+        return
+    if return_to := data.get("target_list_return"):
+        _, _, filter_name, page = str(return_to).split(":")
+        await _show_targets(callback, repository, int(page), filter_name=filter_name)
+        return
+    if return_to := data.get("chat_list_return"):
+        _, _, target_list_id, page = str(return_to).split(":")
+        try:
+            item = await repository.get_target_list_view(int(target_list_id))
+        except NotFoundError:
+            await _show_target_lists(callback, repository, int(page))
+            return
+        await _edit_callback(
+            callback, target_list_details_text(item), target_list_details_menu(item, int(page)),
+            answer=False,
+        )
+        return
     stats = await repository.dashboard()
     await _edit_callback(
         callback,
@@ -1369,6 +1429,9 @@ async def channel_comment_channel(
             return
         buffer = BytesIO()
         await bot.download(document, destination=buffer)
+        if buffer.getbuffer().nbytes > 1_048_576:
+            await answer_panel_input(message, state, "Файл больше 1 МБ.")
+            return
         try:
             content = buffer.getvalue().decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -1647,6 +1710,13 @@ async def begin_order_draft(
     if mode not in {"broadcast", "dialogue"}:
         await _safe_callback_answer(callback, "Неизвестный формат рассылки", show_alert=True)
         return
+    await _start_order_draft(callback, state, repository, settings, mode=mode)
+
+
+async def _start_order_draft(
+    callback: CallbackQuery, state: FSMContext, repository: AdminRepository, settings: Settings,
+    *, mode: str, target_list_id: int | None = None,
+) -> None:
     accounts = await repository.active_owned_accounts(
         require_authorized_session=not settings.dry_run
     )
@@ -1671,7 +1741,7 @@ async def begin_order_draft(
         sender_account_ids=([account.id for account in accounts] if mode == "broadcast" else []),
         dialogue_steps=[],
         target_id=None,
-        target_list_id=None,
+        target_list_id=target_list_id,
         order_selected_target_ids=[],
         primary_text="",
         primary_html=None,
@@ -1827,7 +1897,8 @@ async def _build_order_draft_view(
     elif data.get("target_id") is not None:
         try:
             target = await repository.get_target(int(data["target_id"]))
-            if not target.approved_by_operator or not target.is_standalone:
+            if (not target.approved_by_operator or not target.is_standalone
+                    or target.quality_status == TARGET_QUALITY_BAD):
                 raise NotFoundError("чат больше не доступен для отдельной рассылки")
             view["audience_label"] = f"Чат · {target.title}"
             view["audience_target_count"] = 1
@@ -1840,7 +1911,7 @@ async def _build_order_draft_view(
             if not target_list.approved_count:
                 raise NotFoundError("в базе больше нет включённых чатов")
             view["audience_label"] = (
-                f"База · {target_list.name} · {target_list.approved_count} чатов"
+                f"Список · {target_list.name} · {target_list.approved_count} чатов"
             )
             view["audience_target_count"] = target_list.approved_count
         except NotFoundError:
@@ -3073,7 +3144,7 @@ async def page_order_chats(
         for target_id in data.get("order_selected_target_ids", [])
         if str(target_id).isdigit() and int(target_id) > 0
     }
-    await state.update_data(order_audience_page=targets.page)
+    await state.update_data(order_audience_page=targets.page, order_audience_search_query=None)
     await _remember_origin(callback, state)
     await state.set_state(OrderDraftState.audience_targets)
     await _edit_callback(
@@ -3094,14 +3165,26 @@ async def _show_order_target_checklist(
 ) -> None:
     data = await state.get_data()
     page = max(0, int(data.get("order_audience_page", 0)))
-    targets = await repository.list_approved_targets(page, AUDIENCE_PAGE_SIZE)
-    if targets.page >= targets.pages:
-        targets = await repository.list_approved_targets(targets.pages - 1, AUDIENCE_PAGE_SIZE)
     selected_ids = {
         int(target_id)
         for target_id in data.get("order_selected_target_ids", [])
         if str(target_id).isdigit() and int(target_id) > 0
     }
+    query = str(data.get("order_audience_search_query") or "")
+    if query:
+        items = await repository.search_targets(query, approved_only=True)
+        results = [
+            (f"{'✓' if item.id in selected_ids else '○'} {item.title}",
+             f"order:audience:toggle:{item.id}") for item in items
+        ]
+        await _edit_callback(
+            callback, f"<b>Результаты поиска</b>\n{escape(query)}\n\n"
+            f"Отмечено: <b>{len(selected_ids)}</b>. Нажмите чат, чтобы изменить выбор.",
+            order_audience_search_menu("chats", results, selected_count=len(selected_ids)),
+            answer=answer,
+        )
+        return
+    targets = await repository.list_approved_targets(page, AUDIENCE_PAGE_SIZE)
     await state.update_data(order_audience_page=targets.page)
     await _edit_callback(
         callback,
@@ -3123,6 +3206,16 @@ async def toggle_order_audience_target(
     repository: AdminRepository,
 ) -> None:
     target_id = int((callback.data or "").rsplit(":", 1)[1])
+    data = await state.get_data()
+    selected_ids = {
+        int(item) for item in data.get("order_selected_target_ids", [])
+        if str(item).isdigit() and int(item) > 0
+    }
+    if target_id in selected_ids:
+        selected_ids.remove(target_id)
+        await state.update_data(order_selected_target_ids=sorted(selected_ids))
+        await _show_order_target_checklist(callback, state, repository)
+        return
     try:
         target = await repository.get_target(target_id)
     except NotFoundError:
@@ -3185,6 +3278,20 @@ async def finish_order_audience_targets(
     if not selected_ids:
         await _safe_callback_answer(callback, "Отметьте хотя бы один чат", show_alert=True)
         return
+    targets = await repository.targets_by_ids(selected_ids)
+    available_ids = {
+        target.id for target in targets.values()
+        if target.is_standalone and target.approved_by_operator
+        and target.quality_status != TARGET_QUALITY_BAD
+    }
+    if available_ids != selected_ids:
+        await state.update_data(order_selected_target_ids=sorted(available_ids))
+        await _safe_callback_answer(
+            callback, "Недоступные чаты убраны. Проверьте подборку и подтвердите её снова",
+            show_alert=True,
+        )
+        await _show_order_target_checklist(callback, state, repository, answer=False)
+        return
     await state.update_data(
         target_id=None,
         target_list_id=None,
@@ -3208,7 +3315,7 @@ async def begin_order_audience_search(
     if kind not in {"chats", "lists"}:
         await _safe_callback_answer(callback, "Неизвестный тип аудитории", show_alert=True)
         return
-    await state.update_data(order_audience_search_kind=kind)
+    await state.update_data(order_audience_search_kind=kind, order_audience_search_query=None)
     await _remember_origin(callback, state)
     await state.set_state(OrderDraftState.audience_search)
     await _edit_callback(
@@ -3234,14 +3341,22 @@ async def search_order_audience(
         return
     data = await state.get_data()
     kind = str(data.get("order_audience_search_kind") or "")
+    selected_ids = {
+        int(value) for value in data.get("order_selected_target_ids", [])
+        if str(value).isdigit() and int(value) > 0
+    }
     if kind == "chats":
         items = await repository.search_targets(query, approved_only=True)
-        results = [(f"✓ {item.title}", f"order:audience:toggle:{item.id}") for item in items]
+        results = [
+            (f"{'✓' if item.id in selected_ids else '○'} {item.title}",
+             f"order:audience:toggle:{item.id}") for item in items
+        ]
+        await state.update_data(order_audience_search_query=query)
     elif kind == "lists":
         items = await repository.search_target_lists(query, approved_only=False)
         results = [
             (
-                f"≡ {item.name} · {item.approved_count} чатов",
+                f"≡ {item.name} · {order_target_list_status(item)}",
                 f"order:audience:list:{item.id}",
             )
             for item in items
@@ -3265,7 +3380,7 @@ async def search_order_audience(
             if results
             else "Совпадений нет — попробуйте короче."
         ),
-        order_audience_search_menu(kind, results),
+        order_audience_search_menu(kind, results, selected_count=len(selected_ids)),
     )
 
 
@@ -3307,8 +3422,13 @@ async def choose_order_target(
     repository: AdminRepository,
 ) -> None:
     target_id = int((callback.data or "").rsplit(":", 1)[1])
-    target = await repository.get_target(target_id)
-    if not target.is_standalone or not target.approved_by_operator:
+    try:
+        target = await repository.get_target(target_id)
+    except NotFoundError:
+        await _safe_callback_answer(callback, "Чат больше не существует", show_alert=True)
+        return
+    if (not target.is_standalone or not target.approved_by_operator
+            or target.quality_status == TARGET_QUALITY_BAD):
         await _safe_callback_answer(
             callback,
             "Этот отдельный чат сейчас недоступен",
@@ -3335,7 +3455,21 @@ async def choose_order_target_list(
     repository: AdminRepository,
 ) -> None:
     target_list_id = int((callback.data or "").rsplit(":", 1)[1])
-    target_list = await repository.get_target_list_view(target_list_id)
+    try:
+        target_list = await repository.get_target_list_view(target_list_id)
+    except NotFoundError:
+        await _safe_callback_answer(callback, "Список больше не существует", show_alert=True)
+        return
+    if target_list.item_count == 0 or target_list.bad_count == target_list.item_count:
+        await _edit_callback(
+            callback, f"<b>{escape(target_list.name)}</b>\n\n"
+            + ("Список пуст." if target_list.item_count == 0 else "Все чаты списка исключены.")
+            + " Выберите другой список или измените его состав в разделе чатов.",
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="‹ К спискам", callback_data="order:audience:lists:0"),
+            ]]),
+        )
+        return
     if not target_list.approved_count:
         await _edit_callback(
             callback,
@@ -3799,7 +3933,10 @@ async def begin_target_list_chat_search(
     state: FSMContext,
     repository: AdminRepository,
 ) -> None:
-    _, target_list_id, list_page = (callback.data or "").split(":")
+    parts = (callback.data or "").split(":")
+    _, target_list_id, list_page = parts[:3]
+    filter_name = parts[3] if len(parts) > 3 else "all"
+    chat_page = int(parts[4]) if len(parts) > 4 else 0
     try:
         target_list = await repository.get_target_list_view(int(target_list_id))
     except NotFoundError as exc:
@@ -3811,12 +3948,14 @@ async def begin_target_list_chat_search(
         search_section="targetlist_targets",
         search_target_list_id=target_list.id,
         search_target_list_page=int(list_page),
+        search_target_list_filter=filter_name,
+        search_target_chat_page=chat_page,
     )
     await state.set_state(ListSearchState.query)
-    back_callback = f"tlf:{target_list.id}:{list_page}:all:0"
+    back_callback = f"tlf:{target_list.id}:{list_page}:{filter_name}:{chat_page}"
     await _edit_callback(
         callback,
-        f"<b>Найти чат в базе «{escape(target_list.name)}»</b>\n\n"
+        f"<b>Найти чат в списке «{escape(target_list.name)}»</b>\n\n"
         "Отправьте часть названия, username, ссылку или точный ID чата. "
         "Поиск выполняется только внутри этого списка и покажет до 20 совпадений.",
         search_prompt_menu("targetlist_targets", back_callback=back_callback),
@@ -3843,7 +3982,7 @@ async def perform_list_search(
         items = await repository.search_targets(query)
         results = [
             (
-                f"{'●' if item.approved_by_operator else '◇'} {item.title}",
+                f"{target_status_icon(item)} {item.title}",
                 f"target:details:{item.id}:0",
             )
             for item in items
@@ -3860,6 +3999,8 @@ async def perform_list_search(
     elif section == "targetlist_targets":
         target_list_id = int(data["search_target_list_id"])
         list_page = int(data.get("search_target_list_page", 0))
+        filter_name = str(data.get("search_target_list_filter") or "all")
+        chat_page = int(data.get("search_target_chat_page", 0))
         try:
             items = await repository.search_target_list_targets(target_list_id, query)
         except NotFoundError as exc:
@@ -3868,22 +4009,13 @@ async def perform_list_search(
             return
         results = [
             (
-                (
-                    "×"
-                    if item.quality_status == "bad"
-                    else "×"
-                    if item.last_error_code
-                    else "●"
-                    if item.approved_by_operator
-                    else "◇"
-                )
-                + f" {item.title} · {item.chat_ref}",
-                f"tld:{item.id}:{target_list_id}:{list_page}:0:all",
+                f"{target_status_icon(item)} {item.title} · {item.chat_ref}",
+                f"tld:{item.id}:{target_list_id}:{list_page}:{chat_page}:{filter_name}",
             )
             for item in items
         ]
-        new_search_callback = f"tls:{target_list_id}:{list_page}"
-        back_callback = f"tlf:{target_list_id}:{list_page}:all:0"
+        new_search_callback = f"tls:{target_list_id}:{list_page}:{filter_name}:{chat_page}"
+        back_callback = f"tlf:{target_list_id}:{list_page}:{filter_name}:{chat_page}"
     elif section == "campaigns":
         items = await repository.search_campaigns(query)
         results = [
@@ -3959,7 +4091,7 @@ async def open_menu(
     elif section == "proxies":
         await _show_proxies(callback, proxy_service, page)
     elif section == "targets":
-        await _show_targets(callback, repository, page)
+        await _show_targets(callback, repository, page, filter_name="all")
     elif section == "badtargets":
         await _show_bad_targets(callback, repository, page)
     elif section == "targetlists":
@@ -3992,9 +4124,10 @@ async def ask_stop_all(callback: CallbackQuery) -> None:
         callback,
         "<b>Остановить все отправки?</b>\n\n"
         "Ожидающие отправки сразу остановятся. Для выполняющихся будет выставлен "
-        "флаг отмены, и следующий шаг не запустится. Правила комментариев и реакций "
-        "участников будут поставлены на паузу; их нужно будет включить вручную. "
-        "Это относится к публикациям в чатах, ЛС-рассылкам и приглашениям подписчиков.",
+        "флаг отмены, и следующий шаг не запустится. Правила комментариев, реакций "
+        "участников и кампании историй будут поставлены на паузу; их нужно будет "
+        "включить вручную. Это относится к публикациям в чатах, ЛС/автоудалению, "
+        "приглашениям подписчиков и историям.",
         stop_all_confirmation(),
         answer=False,
     )
@@ -4024,6 +4157,16 @@ async def confirm_stop_all(
         summary_lines.append(
             f"Запусков приглашений остановлено: <b>{result.subscriber_invite_launches}</b> "
             f"· задач: <b>{result.subscriber_invite_tasks}</b>"
+        )
+    if result.story_tagging_campaigns or result.story_tagging_tasks:
+        summary_lines.append(
+            f"Теггинг в историях: кампаний <b>{result.story_tagging_campaigns}</b> "
+            f"· задач <b>{result.story_tagging_tasks}</b>"
+        )
+    if result.story_viewer_campaigns or result.story_viewer_tasks:
+        summary_lines.append(
+            f"Просмотр историй: кампаний <b>{result.story_viewer_campaigns}</b> "
+            f"· задач <b>{result.story_viewer_tasks}</b>"
         )
     if len(summary_lines) == 1:
         summary_lines.append("Активных отправок и правил не найдено.")
@@ -4150,6 +4293,7 @@ async def run_doctor(callback: CallbackQuery, settings: Settings) -> None:
 @router.callback_query(F.data == "proxy:add")
 async def begin_proxy_add(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_callback_answer(callback)
+    await state.clear()
     await _remember_origin(callback, state)
     await state.set_state(ProxyAddState.url)
     await _edit_callback(
@@ -4251,8 +4395,8 @@ async def proxy_add_label(
         await _edit_origin_data(
             bot,
             data,
-            "✓ MTProto-прокси добавлен. Secret сохранён зашифрованно; "
-            "теперь нажмите «Проверить».\n\n" + proxy_details_text(view),
+            "✓ MTProto-прокси добавлен. Secret сохранён зашифрованно.\n\n"
+            + proxy_details_text(view),
             proxy_details_menu(view, 0),
         )
         return
@@ -4367,6 +4511,7 @@ def _proxy_draft_url(data: dict[str, object], settings: Settings) -> str:
 @router.callback_query(F.data == "proxy:mtproto")
 async def begin_proxy_import(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_callback_answer(callback)
+    await state.clear()
     await _remember_origin(callback, state)
     await state.update_data(proxy_group="MTProto" if callback.data == "proxy:mtproto" else None)
     await state.set_state(ProxyImportState.document)
@@ -4380,6 +4525,7 @@ async def begin_proxy_import(callback: CallbackQuery, state: FSMContext) -> None
             "перешлите сообщение со ссылками или прикрепите UTF-8 файл <code>.txt</code>.\n\n"
             "MTProto: <code>https://t.me/proxy?server=host&amp;port=443&amp;secret=...</code> "
             "или <code>tg://proxy?...</code>.\n"
+            "Поддерживаются classic, dd и ee / Fake TLS; secret — HEX или Base64.\n"
             "Также поддерживаются HTTP(S), SOCKS5, "
             "<code>host:port</code> и <code>host:port:login:password</code>.\n"
             "Лимит: <b>2000 строк · 2 МБ</b>.",
@@ -4817,10 +4963,15 @@ async def check_all_proxies(callback: CallbackQuery, proxy_service: ProxyService
     await _safe_callback_answer(callback, "Запустил параллельную проверку")
     results = await proxy_service.check_all()
     healthy = sum(result.healthy for result in results)
+    errors = "\n".join(
+        f"• #{result.proxy_id}: {escape(result.error[:180])}"
+        for result in [item for item in results if item.error][:3]
+    )
     page = await proxy_service.list_proxies(page_number, PAGE_SIZE)
     await _edit_callback(
         callback,
         f"<b>Проверка завершена: {healthy}/{len(results)} прокси рабочие</b>\n\n"
+        + (errors + "\n\n" if errors else "")
         + proxies_text(page),
         proxies_menu(page),
         answer=False,
@@ -5456,7 +5607,11 @@ async def _show_account_group_members(
 
 
 @router.callback_query(F.data.startswith("account:browse:"))
-async def browse_accounts(callback: CallbackQuery, repository: AdminRepository) -> None:
+async def browse_accounts(
+    callback: CallbackQuery, repository: AdminRepository, state: FSMContext | None = None,
+) -> None:
+    if state is not None:
+        await state.clear()
     parts = (callback.data or "").split(":")
     account_filter, group_id, page = _account_scope_from_callback(
         parts,
@@ -6021,7 +6176,10 @@ async def account_scoped_details(
     callback: CallbackQuery,
     account_service: AccountService,
     proxy_service: ProxyService,
+    state: FSMContext | None = None,
 ) -> None:
+    if state is not None:
+        await state.clear()
     parts = (callback.data or "").split(":")
     try:
         account_id = int(parts[2])
@@ -6135,10 +6293,61 @@ async def account_details(
     callback: CallbackQuery,
     account_service: AccountService,
     proxy_service: ProxyService,
+    state: FSMContext | None = None,
 ) -> None:
+    if state is not None:
+        await state.clear()
     _, _, account_id, page = (callback.data or "").split(":")
     await _show_account_details(
         callback, account_service, proxy_service, int(account_id), int(page), answer=True
+    )
+
+
+@router.callback_query(F.data.startswith("account:tools:"))
+async def show_account_tools(callback: CallbackQuery, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
+    page = int((callback.data or "").split(":")[2])
+    await _edit_callback(
+        callback,
+        "<b>Массовые действия</b>\n\n"
+        "<b>Проверки</b> выполняются для всех импортированных аккаунтов, "
+        "независимо от фильтра списка.\n\n"
+        "<b>Профили</b> — сначала выберите все готовые аккаунты или нужную группу, "
+        "затем проверьте изменения и подтвердите их.\n\n"
+        "<b>Очистка</b> — отдельная проверка и подтверждение удаления "
+        "недействительных сессий. Ошибки связи не считаются отзывом сессии.",
+        account_tools_menu(page),
+    )
+
+
+@router.callback_query(F.data.startswith("account:manage:"))
+async def show_account_access(callback: CallbackQuery, account_service: AccountService) -> None:
+    _, _, account_id, page = (callback.data or "").split(":")
+    try:
+        account = await account_service.get_account(int(account_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _edit_callback(
+        callback,
+        f"<b>Доступ · {escape(account.label)}</b>\n\n"
+        "<b>Стереть сессию</b> — удалить доступ из панели и сохранить карточку с историей.\n\n"
+        "<b>Удалить запись</b> — убрать аккаунт из панели. Если он нужен для отчётов, "
+        "останется отключённая карточка без доступа.\n\n"
+        "Перед удалением будет отдельное подтверждение. Сам аккаунт Telegram не удаляется.",
+        account_access_menu(account, int(page)),
+    )
+
+
+@router.callback_query(F.data.startswith("account:diagnostics:"))
+async def show_account_diagnostics(
+    callback: CallbackQuery, account_service: AccountService, proxy_service: ProxyService,
+) -> None:
+    _, _, account_id, page = (callback.data or "").split(":")
+    await _show_account_details(
+        callback, account_service, proxy_service, int(account_id), int(page),
+        answer=True, include_diagnostics=True,
     )
 
 
@@ -6857,6 +7066,7 @@ async def _consume_account_draft(
     account_id: int | None = None,
     cleanup_token: str | None = None,
     expected_state: str | None = None,
+    present: tuple[str, ...] = (),
 ) -> dict[str, object]:
     key = getattr(state, "key", id(state))
     lock = _account_draft_locks.setdefault(key, asyncio.Lock())
@@ -6865,6 +7075,8 @@ async def _consume_account_draft(
         if expected_state is not None and await state.get_state() != expected_state:
             return {}
         if any(not data.get(name) for name in required):
+            return {}
+        if any(name not in data or data[name] is None for name in present):
             return {}
         if account_id is not None and int(data.get("profile_account_id", 0)) != account_id:
             return {}
@@ -7090,6 +7302,8 @@ async def account_profile_first_name(message: Message, state: FSMContext, bot: B
 async def account_profile_last_name(message: Message, state: FSMContext, bot: Bot) -> None:
     raw_value = (message.text or "").strip()
     try:
+        if not raw_value:
+            raise ValueError("Отправьте фамилию текстом или «-», чтобы оставить поле пустым.")
         last_name = "" if raw_value == "-" else _profile_name_input(raw_value, required=False)
     except ValueError as exc:
         await answer_panel_input(message, state, escape(operator_error_message(exc)))
@@ -7117,7 +7331,8 @@ async def confirm_account_name_edit(
 ) -> None:
     _, _, _, account_id, page = (callback.data or "").split(":")
     data = await _consume_account_draft(
-        state, ("profile_account_id", "profile_first_name"), account_id=int(account_id)
+        state, ("profile_account_id", "profile_first_name"), account_id=int(account_id),
+        expected_state=AccountNameEditState.confirm.state,
     )
     if int(data.get("profile_account_id", 0)) != int(account_id):
         await _safe_callback_answer(callback, "Карточка аккаунта устарела", show_alert=True)
@@ -7130,8 +7345,9 @@ async def confirm_account_name_edit(
             last_name=str(data.get("profile_last_name") or ""),
         )
     except (NotFoundError, AccountImportError, AccountProfileError, ConflictError) as exc:
-        if isinstance(callback.message, Message):
-            await callback.message.answer(f"× {escape(operator_error_message(exc))}")
+        await _profile_edit_failure(
+            callback, state, account_service, proxy_service, int(account_id), int(page), exc,
+        )
         return
     if await state.get_data() or await state.get_state():
         if isinstance(callback.message, Message):
@@ -7144,6 +7360,126 @@ async def confirm_account_name_edit(
         int(account_id),
         int(page),
         banner="✓ <b>Имя Telegram обновлено.</b>\n\n",
+    )
+
+
+async def _profile_edit_failure(
+    callback: CallbackQuery,
+    state: FSMContext,
+    account_service: AccountService,
+    proxy_service: ProxyService,
+    account_id: int,
+    page: int,
+    error: Exception,
+) -> None:
+    # A consumed confirmation must finish on an actionable screen, even on
+    # failure. Never overwrite a new wizard opened while Telegram was working.
+    banner = f"× <b>Изменение не подтверждено</b>\n{escape(operator_error_message(error))}\n\n"
+    if await state.get_state() or await state.get_data():
+        if isinstance(callback.message, Message):
+            await callback.message.answer(banner)
+        return
+    if isinstance(error, NotFoundError):
+        await _edit_callback(
+            callback, banner,
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="‹ К аккаунтам", callback_data=f"menu:accounts:{page}"),
+            ]]), answer=False,
+        )
+        return
+    await _show_account_details(
+        callback, account_service, proxy_service, account_id, page, banner=banner,
+    )
+
+
+@router.callback_query(F.data.startswith("account:username:edit:"))
+async def begin_account_username_edit(
+    callback: CallbackQuery, state: FSMContext, account_service: AccountService,
+) -> None:
+    _, _, _, account_id, page = (callback.data or "").split(":")
+    try:
+        account = await account_service.get_account(int(account_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    if not _profile_name_account_ready(account):
+        await _safe_callback_answer(callback, "Сначала проверьте Telegram-сессию", show_alert=True)
+        return
+    await state.clear()
+    await _remember_origin(callback, state)
+    await state.update_data(profile_account_id=int(account_id), profile_page=int(page))
+    await state.set_state(AccountUsernameEditState.text)
+    current = f"@{escape(account.username)}" if account.username else "не установлен"
+    await _edit_callback(
+        callback,
+        f"<b>Юзернейм Telegram · {escape(account.label)}</b>\n\n"
+        f"Сейчас: <b>{current}</b>\n\n"
+        "Отправьте новый юзернейм с @ или без него. Допустимо 5–32 символа: "
+        "латинские буквы, цифры и подчёркивания.\n\n"
+        "Для удаления обычного юзернейма отправьте <code>-</code>. "
+        "Перед сохранением будет подтверждение. Коллекционные адреса управляются отдельно.",
+        cancel_menu(),
+    )
+
+
+@router.message(AccountUsernameEditState.text)
+async def account_profile_username(message: Message, state: FSMContext, bot: Bot) -> None:
+    raw = (message.text or "").strip()
+    try:
+        if not raw:
+            raise AccountProfileError("Отправьте юзернейм текстом или «-» для удаления")
+        username = "" if raw == "-" else normalize_profile_username(raw)
+    except AccountProfileError as exc:
+        await answer_panel_input(message, state, escape(operator_error_message(exc)))
+        return
+    await state.update_data(profile_username=username)
+    await state.set_state(AccountUsernameEditState.confirm)
+    data = await state.get_data()
+    preview = (
+        f"Новый адрес: <b>@{escape(username)}</b>\nСсылка: https://t.me/{escape(username)}"
+        if username else "Обычный юзернейм будет удалён из профиля Telegram."
+    )
+    await _edit_origin(
+        bot, state, f"<b>Сохранить юзернейм?</b>\n\n{preview}",
+        account_username_confirmation(
+            int(data["profile_account_id"]), int(data["profile_page"]), clear=not username,
+        ),
+    )
+
+
+@router.callback_query(
+    AccountUsernameEditState.confirm, F.data.startswith("account:username:confirm:"),
+)
+async def confirm_account_username_edit(
+    callback: CallbackQuery, state: FSMContext,
+    account_service: AccountService, proxy_service: ProxyService,
+) -> None:
+    _, _, _, account_id, page = (callback.data or "").split(":")
+    data = await _consume_account_draft(
+        state, ("profile_account_id",), account_id=int(account_id), present=("profile_username",),
+        expected_state=AccountUsernameEditState.confirm.state,
+    )
+    if not data:
+        await _safe_callback_answer(callback, "Подтверждение устарело", show_alert=True)
+        return
+    await _safe_callback_answer(callback, "Сохраняю юзернейм в Telegram…")
+    try:
+        await account_service.update_profile_username(
+            int(account_id), username=str(data["profile_username"]),
+        )
+    except (NotFoundError, AccountImportError, AccountProfileError, ConflictError) as exc:
+        await _profile_edit_failure(
+            callback, state, account_service, proxy_service, int(account_id), int(page), exc,
+        )
+        return
+    banner = "✓ Юзернейм сохранён." if data["profile_username"] else "✓ Юзернейм удалён."
+    if await state.get_state() or await state.get_data():
+        if isinstance(callback.message, Message):
+            await callback.message.answer(banner)
+        return
+    await _show_account_details(
+        callback, account_service, proxy_service, int(account_id), int(page),
+        banner=banner + "\n\n",
     )
 
 
@@ -7180,6 +7516,7 @@ async def begin_account_about_edit(
             f"Текущее описание: <code>{current}</code>\n\n"
             "Отправьте новый текст до <b>70 символов</b>. Ссылка вида "
             "<code>https://site.example</code> станет кликабельной в профиле. "
+            "Переносы строк будут заменены пробелами. "
             "Отправьте <code>-</code>, чтобы очистить описание.",
         ),
         cancel_menu(),
@@ -7200,7 +7537,8 @@ async def account_profile_about(message: Message, state: FSMContext, bot: Bot) -
     await _edit_origin(
         bot,
         state,
-        f"<b>Новое описание</b>\n\n<code>{preview}</code>\n\nСохранить в Telegram?",
+        f"<b>Новое описание</b>\n\n<code>{preview}</code>\n\n"
+        f"Символов: <b>{len(about)}/70</b>\nСохранить в Telegram?",
         account_about_confirmation(int(data["profile_account_id"]), int(data["profile_page"])),
     )
 
@@ -7216,7 +7554,10 @@ async def confirm_account_about_edit(
     proxy_service: ProxyService,
 ) -> None:
     _, _, _, account_id, page = (callback.data or "").split(":")
-    data = await _consume_account_draft(state, ("profile_account_id",), account_id=int(account_id))
+    data = await _consume_account_draft(
+        state, ("profile_account_id",), account_id=int(account_id), present=("profile_about",),
+        expected_state=AccountAboutEditState.confirm.state,
+    )
     if int(data.get("profile_account_id", 0)) != int(account_id):
         await _safe_callback_answer(callback, "Карточка аккаунта устарела", show_alert=True)
         return
@@ -7226,8 +7567,9 @@ async def confirm_account_about_edit(
             int(account_id), about=str(data["profile_about"])
         )
     except (NotFoundError, AccountImportError, AccountProfileError, ConflictError) as exc:
-        if isinstance(callback.message, Message):
-            await callback.message.answer(f"× {escape(operator_error_message(exc))}")
+        await _profile_edit_failure(
+            callback, state, account_service, proxy_service, int(account_id), int(page), exc,
+        )
         return
     if await state.get_data() or await state.get_state():
         if isinstance(callback.message, Message):
@@ -7324,6 +7666,12 @@ async def choose_bulk_account_about_scope(
 async def begin_bulk_account_about(callback: CallbackQuery, state: FSMContext) -> None:
     await _remember_origin(callback, state)
     data = await state.get_data()
+    if not data.get("profile_about_scope_ids"):
+        await _edit_callback(
+            callback, "Выбор аккаунтов устарел. Выберите область заново.",
+            account_about_bulk_result_menu(),
+        )
+        return
     scope_label = str(data.get("profile_about_scope_label") or "всех готовых")
     await state.set_state(AccountAboutBulkState.text)
     await _edit_callback(
@@ -7335,7 +7683,8 @@ async def begin_bulk_account_about(callback: CallbackQuery, state: FSMContext) -
             f"Область: <b>{escape(scope_label)}</b>\n\n"
             "Отправьте текст до <b>70 символов</b>. Он будет установлен только у "
             "аккаунтов выбранной области с готовой Telegram-сессией. Обычная ссылка "
-            "<code>https://…</code> будет кликабельной в профиле.",
+            "<code>https://…</code> будет кликабельной в профиле. "
+            "Переносы строк будут заменены пробелами.",
         ),
         cancel_menu(),
     )
@@ -7360,6 +7709,8 @@ async def receive_bulk_account_about(message: Message, state: FSMContext, bot: B
         state,
         "<b>Установить это описание?</b>\n\n"
         + (f"Область: <b>{escape(scope_label)}</b>\n\n" if scope_label else "")
+        + f"Аккаунтов: <b>{len(data.get('profile_about_scope_ids') or [])}</b>\n"
+        + f"Символов: <b>{len(about)}/70</b>\n\n"
         + f"<code>{escape(about)}</code>",
         account_about_bulk_confirmation(scope_label=scope_label),
     )
@@ -7373,16 +7724,10 @@ async def _apply_bulk_account_about(
     account_service: AccountService,
     scope_ids: set[int],
     scope_label: str | None = None,
+    state: FSMContext | None = None,
 ) -> None:
     accounts = await _ready_profile_accounts(repository)
     accounts = [account for account in accounts if int(account.id) in scope_ids]
-    if not accounts:
-        await _safe_callback_answer(
-            callback,
-            "Нет аккаунтов с готовой Telegram-сессией",
-            show_alert=True,
-        )
-        return
     if len(accounts) > 200:
         await _safe_callback_answer(
             callback,
@@ -7391,21 +7736,31 @@ async def _apply_bulk_account_about(
         )
         return
     await _safe_callback_answer(callback, "Обновляю описания через Telegram…")
-    result = await account_service.bulk_update_profile_about(
-        [int(account.id) for account in accounts], about=about
+    skipped = len(scope_ids) - len(accounts)
+    result = (
+        await account_service.bulk_update_profile_about(
+            [int(account.id) for account in accounts], about=about,
+        ) if accounts else None
     )
     failures = "\n".join(
-        f"• #{item.account_id}: {escape(item.error)}" for item in result.failures[:5]
+        f"• #{item.account_id}: {escape(item.error)}"
+        for item in (result.failures[:5] if result else [])
     )
-    await _edit_callback(
-        callback,
+    text = (
         f"<b>Описания обработаны</b>\n\n"
-        f"Обновлено: <b>{len(result.updated)}</b>\n"
-        f"Не удалось: <b>{len(result.failures)}</b>"
+        f"Выбрано: <b>{len(scope_ids)}</b>\n"
+        f"Обновлено: <b>{len(result.updated) if result else 0}</b>\n"
+        f"Не удалось: <b>{len(result.failures) if result else 0}</b>"
+        + (f"\nПропущено: <b>{skipped}</b> — сессия или статус изменились" if skipped else "")
         + (f"\nОбласть: <b>{escape(scope_label)}</b>" if scope_label else "")
-        + (f"\n\n<b>Первые ошибки</b>\n{failures}" if failures else ""),
-        account_about_bulk_result_menu(),
-        answer=False,
+        + (f"\n\n<b>Первые ошибки</b>\n{failures}" if failures else "")
+    )
+    if state is not None and (await state.get_data() or await state.get_state()):
+        if isinstance(callback.message, Message):
+            await callback.message.answer(text)
+        return
+    await _edit_callback(
+        callback, text, account_about_bulk_result_menu(), answer=False,
     )
 
 
@@ -7446,6 +7801,7 @@ async def confirm_bulk_account_about(
         account_service=account_service,
         scope_ids=scope_ids,
         scope_label=scope_label,
+        state=state,
     )
 
 
@@ -7461,23 +7817,31 @@ async def ask_clear_bulk_account_about(callback: CallbackQuery, state: FSMContex
         )
         return
     scope_label = str(data.get("profile_about_scope_label") or "") or None
+    await _remember_origin(callback, state)
+    await state.set_state(AccountAboutBulkState.clear_confirm)
     await _edit_callback(
         callback,
         "<b>Очистить описания?</b>\n\n"
         + (f"Область: <b>{escape(scope_label)}</b>\n\n" if scope_label else "")
+        + f"Аккаунтов: <b>{len(raw_scope_ids)}</b>\n\n"
         + "Описание будет удалено только у аккаунтов выбранной области с готовой Telegram-сессией.",
         account_about_bulk_confirmation(clear=True, scope_label=scope_label),
     )
 
 
-@router.callback_query(F.data == "account:about:bulk:clear:confirm")
+@router.callback_query(
+    AccountAboutBulkState.clear_confirm, F.data == "account:about:bulk:clear:confirm",
+)
 async def confirm_clear_bulk_account_about(
     callback: CallbackQuery,
     state: FSMContext,
     repository: AdminRepository,
     account_service: AccountService,
 ) -> None:
-    data = await _consume_account_draft(state, ("profile_about_scope_ids",))
+    data = await _consume_account_draft(
+        state, ("profile_about_scope_ids",),
+        expected_state=AccountAboutBulkState.clear_confirm.state,
+    )
     raw_scope_ids = data.get("profile_about_scope_ids")
     scope_ids = (
         {
@@ -7503,6 +7867,7 @@ async def confirm_clear_bulk_account_about(
         account_service=account_service,
         scope_ids=scope_ids,
         scope_label=scope_label,
+        state=state,
     )
 
 
@@ -7764,7 +8129,17 @@ async def account_avatar_photo(
             file_name=file_name,
         )
     except (NotFoundError, AccountImportError, AccountProfileError, ConflictError) as exc:
-        await message.answer(f"× {escape(operator_error_message(exc))}")
+        if await state.get_state() or await state.get_data():
+            await message.answer(f"× {escape(operator_error_message(exc))}")
+            return
+        await _edit_origin_data(
+            bot, data,
+            f"× <b>Аватар не подтверждён</b>\n{escape(operator_error_message(exc))}",
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="‹ К аккаунту",
+                                     callback_data=f"account:details:{account_id}:{data['profile_page']}"),
+            ]]),
+        )
         return
     proxy_slot, shared_proxy_accounts, proxy_view = await _account_proxy_summary(
         proxy_service, account_id
@@ -7823,8 +8198,10 @@ async def confirm_delete_account_avatars(
     try:
         _, deleted = await account_service.delete_profile_photos(int(account_id))
     except (NotFoundError, AccountImportError, AccountProfileError, ConflictError) as exc:
-        if isinstance(callback.message, Message):
-            await callback.message.answer(f"× {escape(operator_error_message(exc))}")
+        await _show_account_details(
+            callback, account_service, proxy_service, int(account_id), int(page),
+            banner=f"× <b>Удаление не подтверждено</b>\n{escape(operator_error_message(exc))}\n\n",
+        )
         return
     await _show_account_details(
         callback,
@@ -8034,14 +8411,14 @@ async def confirm_delete_account(
         if result.preserved_for_history
         else "Аккаунт удалён полностью"
     )
-    if result.preserved_for_history:
-        await _show_accounts(
-            callback,
-            repository,
-            int(page),
-        )
-        return
-    await _show_accounts(callback, repository, int(page))
+    return_to = account_list_return(getattr(callback.message, "reply_markup", None))
+    account_filter, group_id, selected_page = _account_scope_from_callback(
+        (return_to or f"account:browse:a:all:{page}").split(":"),
+        filter_index=2, group_index=3, page_index=4,
+    )
+    await _show_accounts(
+        callback, repository, selected_page, account_filter=account_filter, group_id=group_id,
+    )
 
 
 @router.callback_query(F.data.startswith("account:import:"))
@@ -8605,6 +8982,7 @@ async def _import_json_message(
 @router.callback_query(F.data == "target:add")
 async def begin_target_create(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_callback_answer(callback)
+    await state.clear()
     await _remember_origin(callback, state)
     await state.set_state(TargetCreateState.chat_ref)
     await _edit_callback(
@@ -8624,6 +9002,7 @@ async def begin_target_create(callback: CallbackQuery, state: FSMContext) -> Non
 @router.callback_query(F.data == "target:import")
 async def begin_target_import(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_callback_answer(callback)
+    await state.clear()
     await _remember_origin(callback, state)
     await state.set_state(TargetImportState.name)
     await _edit_callback(
@@ -8686,6 +9065,9 @@ async def import_target_document(
             return
         buffer = BytesIO()
         await bot.download(document, destination=buffer)
+        if buffer.getbuffer().nbytes > 1_048_576:
+            await answer_panel_input(message, state, "Файл больше 1 МБ.")
+            return
         try:
             content = buffer.getvalue().decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -8755,8 +9137,8 @@ async def import_target_document(
             folder_stats={},
             folder_errors=[],
         )
-    except ConflictError as exc:
-        await message.answer(escape(operator_error_message(exc)))
+    except (ConflictError, NotFoundError) as exc:
+        await answer_panel_input(message, state, escape(operator_error_message(exc)))
 
 
 def _target_folder_account_picker_text(folder_count: int, account_count: int, *, page: int) -> str:
@@ -8824,6 +9206,7 @@ async def import_target_folders(
         "folders": len(slugs),
         "groups": 0,
         "channels": 0,
+        "channels_skipped": 0,
         "restricted": 0,
         "inaccessible": 0,
     }
@@ -8833,10 +9216,11 @@ async def import_target_folders(
         except (NotFoundError, AccountImportError, ChatFolderError) as exc:
             folder_errors.append(f"{slug[:10]}…: {operator_error_message(exc)}")
             continue
-        stats["channels"] += preview.skipped_channels
+        channels = preview.importable_channels
+        stats["channels_skipped"] += preview.skipped_channels
         stats["restricted"] += preview.restricted_groups
         stats["inaccessible"] += preview.inaccessible
-        for item in preview.importable_groups:
+        for item in (*preview.importable_groups, *channels):
             entries[item.chat_ref.casefold()] = TargetSeed(
                 chat_ref=item.chat_ref,
                 title=item.title,
@@ -8844,7 +9228,8 @@ async def import_target_folders(
                 folder_slug=preview.slug,
                 telegram_peer_id=item.peer_id,
             )
-    stats["groups"] = len(entries)
+    stats["groups"] = sum(item.chat_type in {"group", "supergroup"} for item in entries.values())
+    stats["channels"] = sum(item.chat_type == "channel" for item in entries.values())
     try:
         await _finish_target_import(
             bot=bot,
@@ -8854,7 +9239,7 @@ async def import_target_folders(
             folder_stats=stats,
             folder_errors=folder_errors,
         )
-    except ConflictError as exc:
+    except (ConflictError, NotFoundError) as exc:
         if isinstance(callback.message, Message):
             await callback.message.answer(f"× {escape(operator_error_message(exc))}")
 
@@ -8871,28 +9256,35 @@ async def _finish_target_import(
     data = await state.get_data()
     direct_refs = [str(value) for value in data.get("target_direct_refs", [])]
     if not direct_refs and not folder_entries:
-        detail = folder_errors[0] if folder_errors else "в папках нет доступных групп"
+        detail = folder_errors[0] if folder_errors else "в папках нет доступных групп или каналов"
         raise ConflictError(detail)
-    target_list, added, reused = await repository.create_target_list(
-        name=str(data["target_list_name"]),
-        chat_refs=direct_refs,
-        entries=folder_entries,
-    )
+    append_to = data.get("target_append_list_id")
+    if append_to is not None:
+        target_list, added, reused = await repository.append_target_list(
+            int(append_to), chat_refs=direct_refs, entries=folder_entries,
+        )
+    else:
+        target_list, added, reused = await repository.create_target_list(
+            name=str(data["target_list_name"]), chat_refs=direct_refs, entries=folder_entries,
+        )
     issues = [str(value) for value in data.get("target_import_issues", [])]
     issues_preview = "\n".join(issues[:5])
     report = (
-        f"✓ <b>Умный импорт завершён</b>\n\n"
-        f"Добавлено: <b>{added}</b>\n"
-        f"Уже существовало: <b>{reused}</b>\n"
+        "✓ <b>Импорт завершён</b>\n\n"
+        + (f"Добавлено в список: <b>{added}</b>\nУже в этом списке: <b>{reused}</b>\n"
+           if append_to is not None else
+           f"Новых чатов: <b>{added}</b>\nИз каталога: <b>{reused}</b>\n")
+        +
         f"Дубликатов в списке: <b>{int(data.get('target_import_duplicates', 0))}</b>\n"
         f"Ошибок строк: <b>{len(issues)}</b>"
     )
     if folder_stats:
         report += (
             "\n\n<b>Папки Telegram</b>\n"
-            f"Групп добавлено: <b>{folder_stats.get('groups', 0)}</b>\n"
-            f"Каналов пропущено (импортируются только группы): "
-            f"<b>{folder_stats.get('channels', 0)}</b>\n"
+            f"Групп подходит для импорта: <b>{folder_stats.get('groups', 0)}</b>\n"
+            f"Каналов с правом публикации: <b>{folder_stats.get('channels', 0)}</b>\n"
+            f"Каналов без доступа или права публикации пропущено: "
+            f"<b>{folder_stats.get('channels_skipped', 0)}</b>\n"
             f"Групп с запретом сообщений пропущено: "
             f"<b>{folder_stats.get('restricted', 0)}</b>\n"
             f"Недоступных чатов: <b>{folder_stats.get('inaccessible', 0)}</b>"
@@ -8903,11 +9295,16 @@ async def _finish_target_import(
         )
     if issues_preview:
         report += f"\n\n<b>Первые ошибки</b>\n<code>{escape(issues_preview)}</code>"
-    report += (
-        f"\n\nБаза: <b>{escape(target_list.name)}</b>\n"
-        "Чаты пока выключены. Откройте карточку списка и нажмите "
-        "«Использовать все чаты»."
-    )
+    if append_to is not None:
+        item = await repository.get_target_list_view(target_list.id)
+        await state.clear()
+        await _edit_origin_data(
+            bot, data, report + "\n\nНовые чаты выключены. Включите нужные в составе списка. "
+            "Состояние ранее добавленных чатов сохранено.\n\n" + target_list_details_text(item),
+            target_list_details_menu(item, int(data.get("target_append_list_page", 0))),
+        )
+        return
+    report += f"\n\nСписок: <b>{escape(target_list.name)}</b>\n"
     resume_draft = data.get("order_resume_draft")
     if isinstance(resume_draft, dict) and resume_draft.get("order_draft_active"):
         restored_draft = dict(resume_draft)
@@ -8922,22 +9319,19 @@ async def _finish_target_import(
         await _edit_origin_data(
             bot,
             data,
-            report.replace(
-                "Чаты пока выключены. Откройте карточку списка и нажмите «Использовать все чаты».",
-                "Черновик рассылки сохранён. Для безопасности новые чаты выключены: "
-                "подтвердите включение доступных чатов кнопкой ниже, и список сразу "
-                "станет аудиторией этой рассылки.",
-            ),
+            report + "Черновик рассылки сохранён. Новые чаты выключены: подтвердите "
+            "включение доступных чатов кнопкой ниже, и список станет аудиторией этой рассылки.",
             order_target_list_activation_menu(target_list.id),
         )
         return
     await state.clear()
-    page = await repository.list_target_lists(0, PAGE_SIZE)
+    item = await repository.get_target_list_view(target_list.id)
     await _edit_origin_data(
         bot,
         data,
-        report + "\n\n" + target_lists_text(page),
-        target_lists_menu(page),
+        report + "Чаты пока выключены. Включите нужные в составе списка "
+        "или все доступные кнопкой ниже.\n\n" + target_list_details_text(item),
+        target_list_details_menu(item, 0),
     )
 
 
@@ -8962,10 +9356,13 @@ async def target_chat_ref(
         await answer_panel_input(
             message,
             state,
-            "Это ссылка на папку. Используйте « Импорт .txt» — там бот покажет "
+            "Это ссылка на папку. Используйте «Создать / импортировать список» — там бот покажет "
             "отдельный отчёт по папкам."
         )
         return
+    data = await state.get_data()
+    return_to = str(data.get("target_list_return") or "target:list:all:0")
+    page_number = int(return_to.rsplit(":", 1)[-1])
     existing = await repository.find_target_by_chat_ref(parsed.canonical)
     if existing is not None and existing.is_standalone:
         timings = await repository.target_timings(existing.id)
@@ -8975,24 +9372,24 @@ async def target_chat_ref(
             "ℹ️ <b>Этот чат уже добавлен.</b> Повторно создавать его не нужно. "
             "Его название будет обновлено по данным Telegram при следующей проверке доступа.\n\n"
             + target_details_text(existing, timings),
-            target_details_menu(existing, 0),
+            target_details_menu(existing, page_number),
         )
         await state.clear()
         return
     try:
-        await repository.create_target(chat_ref=parsed.canonical)
+        target = await repository.create_target(chat_ref=parsed.canonical)
     except ConflictError as exc:
         await answer_panel_input(message, state, escape(operator_error_message(exc)))
         return
-    data = await state.get_data()
     await state.clear()
-    page = await repository.list_targets(0, PAGE_SIZE)
+    timings = await repository.target_timings(target.id)
     await _edit_origin_data(
         bot,
         data,
-        "✓ Чат добавлен и пока закрыт. Его название будет автоматически взято из Telegram "
-        "при первой проверке доступа.\n\n" + targets_text(page),
-        targets_menu(page),
+        "✓ Чат добавлен и пока выключен. Нажмите «Использовать чат», чтобы включить его "
+        "для выбора в заказе. Название и тип определятся при проверке Telegram.\n\n"
+        + target_details_text(target, timings),
+        target_details_menu(target, page_number),
     )
 
 
@@ -9022,9 +9419,13 @@ async def change_all_standalone_targets_approval(
     callback: CallbackQuery,
     repository: AdminRepository,
 ) -> None:
-    _, _, action, page = (callback.data or "").split(":")
+    parts = (callback.data or "").split(":")
+    _, _, action, page = parts[:4]
+    filter_name = parts[4] if len(parts) > 4 else "all"
     approved = action == "approve"
-    changed, skipped_bad = await repository.set_standalone_targets_approval(approved)
+    changed, skipped_bad = await repository.set_standalone_targets_approval(
+        approved, filter_name=filter_name,
+    )
     if approved:
         message = f"Включено чатов: {changed}"
         if skipped_bad:
@@ -9032,7 +9433,14 @@ async def change_all_standalone_targets_approval(
     else:
         message = f"Выключено чатов: {changed}"
     await _safe_callback_answer(callback, message, show_alert=True)
-    await _show_targets(callback, repository, int(page))
+    await _show_targets(callback, repository, int(page), filter_name=filter_name)
+
+
+@router.callback_query(F.data.startswith("target:list:"))
+async def browse_targets(callback: CallbackQuery, repository: AdminRepository) -> None:
+    _, _, filter_name, page = (callback.data or "").split(":")
+    await _safe_callback_answer(callback)
+    await _show_targets(callback, repository, int(page), filter_name=filter_name)
 
 
 @router.callback_query(F.data.startswith("target:bad:details:"))
@@ -9402,7 +9810,10 @@ async def begin_target_list_rename(
         return
     await state.clear()
     await _remember_origin(callback, state)
-    await state.update_data(target_list_rename_id=item.id, target_list_rename_page=int(page))
+    await state.update_data(
+        target_list_rename_id=item.id, target_list_rename_page=int(page),
+        chat_list_return=f"targetlist:details:{item.id}:{page}",
+    )
     await state.set_state(TargetListRenameState.name)
     await _edit_callback(
         callback,
@@ -9431,8 +9842,80 @@ async def save_target_list_name(
     await _edit_origin_data(
         bot,
         data,
-        "✓ <b>База переименована.</b>\n\n" + target_list_details_text(item),
+        "✓ <b>Список переименован.</b>\n\n" + target_list_details_text(item),
         target_list_details_menu(item, int(data["target_list_rename_page"])),
+    )
+
+
+@router.callback_query(F.data.startswith("targetlist:append:"))
+async def begin_target_list_append(
+    callback: CallbackQuery, state: FSMContext, repository: AdminRepository,
+) -> None:
+    _, _, target_list_id, page = (callback.data or "").split(":")
+    try:
+        item = await repository.get_target_list_view(int(target_list_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await state.clear()
+    await _remember_origin(callback, state)
+    await state.update_data(
+        target_append_list_id=item.id, target_append_list_page=int(page),
+        chat_list_return=f"targetlist:details:{item.id}:{page}",
+    )
+    await state.set_state(TargetImportState.document)
+    await _edit_callback(
+        callback, f"<b>Добавить чаты в «{escape(item.name)}»</b>\n\n"
+        "Вставьте ссылки сообщением или прикрепите UTF-8 TXT: один чат на строку. "
+        "Можно использовать @username, chat ID, приглашения и Telegram-папки.\n\n"
+        "До 500 строк · 1 МБ. Дубликаты будут пропущены. Новые чаты появятся "
+        "выключенными; настройки существующих чатов сохранятся.",
+        cancel_menu(),
+    )
+
+
+@router.callback_query(F.data.startswith("targetlist:export:"))
+async def export_target_list_document(
+    callback: CallbackQuery, repository: AdminRepository,
+) -> None:
+    _, _, target_list_id, _ = (callback.data or "").split(":")
+    try:
+        name, refs = await repository.export_target_list(int(target_list_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    if not refs:
+        await _safe_callback_answer(callback, "В списке пока нет чатов", show_alert=True)
+        return
+    await _safe_callback_answer(callback)
+    if isinstance(callback.message, Message):
+        await callback.message.answer_document(
+            BufferedInputFile(
+                ("\n".join(refs) + "\n").encode("utf-8"),
+                filename=f"chat-list-{target_list_id}.txt",
+            ),
+            caption=f"<b>{escape(name)}</b> · {len(refs)} чатов\n"
+            "Полный состав списка, включая выключенные чаты. Один адрес на строку.",
+        )
+
+
+@router.callback_query(F.data.startswith("targetlist:order:"))
+async def start_order_from_target_list(
+    callback: CallbackQuery, state: FSMContext, repository: AdminRepository, settings: Settings,
+) -> None:
+    _, _, target_list_id, _ = (callback.data or "").split(":")
+    try:
+        item = await repository.get_target_list_view(int(target_list_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    if not item.approved_count:
+        await _safe_callback_answer(
+            callback, "Сначала включите нужные чаты в этом списке", show_alert=True,
+        )
+        return
+    await _start_order_draft(
+        callback, state, repository, settings, mode="broadcast", target_list_id=item.id,
     )
 
 
@@ -9512,14 +9995,16 @@ async def bulk_change_all_target_list_chats(
     _, action, target_list_id, list_page, filter_name, chat_page = (callback.data or "").split(":")
     approved = action == "approve"
     try:
-        changed = await repository.set_target_list_approval(int(target_list_id), approved)
+        changed = await repository.set_target_list_approval(
+            int(target_list_id), approved, filter_name=filter_name,
+        )
         target_list = await repository.get_target_list_view(int(target_list_id))
     except (NotFoundError, ConflictError) as exc:
         await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
         return
     if approved:
         message = f"Включено чатов: {changed}"
-        if target_list.bad_count:
+        if target_list.bad_count and filter_name == "all":
             message += f" · плохих оставил выключенными: {target_list.bad_count}"
     else:
         message = f"Выключено чатов: {changed}"
@@ -9711,7 +10196,7 @@ async def confirm_delete_target_list(callback: CallbackQuery, repository: AdminR
     except (NotFoundError, ConflictError) as exc:
         await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
         return
-    await _safe_callback_answer(callback, "База удалена; лишние импортированные чаты очищены")
+    await _safe_callback_answer(callback, "Список удалён; лишние импортированные чаты очищены")
     await _show_target_lists(callback, repository, int(page))
 
 
@@ -16025,13 +16510,19 @@ async def confirm_direct_blacklist_chat_parse(
         )
         return
     dashboard = await direct_messages.dashboard()
+    story_note = (
+        f"\nВ том числе просмотров историй: <b>{result.cancelled_story_viewer_tasks:,}</b>"
+        if result.cancelled_story_viewer_tasks
+        else ""
+    )
     await _edit_callback(
         callback,
         "<b>Стоп-лист обновлён из файла чата</b>\n\n"
         f"Прочитано уникальных ID: <b>{len(parsed.telegram_user_ids):,}</b>\n"
         f"Добавлено новых: <b>{result.added:,}</b>\n"
         f"Уже были в стоп-листе: <b>{result.already_present:,}</b>\n"
-        f"Отменено ожидающих задач: <b>{result.cancelled_tasks:,}</b>\n"
+        f"Отменено ожидающих задач: <b>{result.cancelled_tasks:,}</b>"
+        f"{story_note}\n"
         f"Всего запрещено: <b>{dashboard.blacklist_count:,}</b>",
         direct_blacklist_menu(),
         answer=False,
@@ -16112,6 +16603,10 @@ async def add_direct_blacklist_ids(
     )
     if result.cancelled_invite_tasks:
         cancelled += f"\nВ том числе приглашений: <b>{result.cancelled_invite_tasks:,}</b>"
+    if result.cancelled_story_viewer_tasks:
+        cancelled += (
+            f"\nВ том числе просмотров историй: <b>{result.cancelled_story_viewer_tasks:,}</b>"
+        )
     duplicates = f"\nПовторов в списке: <b>{parsed.duplicates:,}</b>" if parsed.duplicates else ""
     await answer_panel_input(
         message,
@@ -16227,6 +16722,16 @@ async def open_subscriber_lists(
     )
 
 
+@router.callback_query(F.data.regexp(r"^dm:overview:(1|7|30):(live|sim|legacy)$"))
+async def open_subscriber_overview(callback: CallbackQuery, repository: AdminRepository) -> None:
+    await _safe_callback_answer(callback)
+    _, _, days, mode = (callback.data or "").split(":")
+    report = await repository.subscriber_overview(int(days), OverviewMode(mode))
+    await _edit_callback(
+        callback, subscriber_overview_text(report), subscriber_overview_menu(report), answer=False,
+    )
+
+
 @router.callback_query(F.data.startswith("dm:list:"))
 async def open_subscriber_list(
     callback: CallbackQuery,
@@ -16324,7 +16829,7 @@ async def select_direct_service_action(
         return
     if kind not in DIRECT_SERVICE_ACTIONS or (
         kind == "auto_delete" and period not in AUTO_DELETE_PERIODS
-    ):
+    ) or (kind == "protect_content" and period != 0):
         await _safe_callback_answer(callback, "Неизвестное действие", show_alert=True)
         return
     data = await state.get_data()
@@ -16428,11 +16933,11 @@ async def set_direct_recipient_limit(
     item = await direct_messages.get_subscriber_list(list_id)
     raw = (message.text or "").strip().casefold()
     if raw in {"все", "all"}:
-        limit = {
+        limit = min(1_000_000, {
             SubscriberSegment.ALL: item.member_count,
             SubscriberSegment.PREMIUM: item.premium_count,
             SubscriberSegment.NON_PREMIUM: item.non_premium_count,
-        }[segment]
+        }[segment])
     else:
         try:
             limit = int(raw.replace(" ", ""))
@@ -16493,8 +16998,18 @@ async def _show_direct_account_picker(
     )
     data = await state.get_data()
     selected = {int(value) for value in data.get("direct_account_ids", [])}
-    available_ids = {int(account.id) for account in accounts}
     service_action = data.get("direct_operation_kind") in DIRECT_SERVICE_ACTIONS
+    excluded_count = 0
+    if service_action:
+        allowed = [
+            account for account in accounts
+            if service_sender_unavailable_reason(
+                account, str(data["direct_operation_kind"]), live=not settings.dry_run
+            ) is None
+        ]
+        excluded_count = len(accounts) - len(allowed)
+        accounts = allowed
+    available_ids = {int(account.id) for account in accounts}
     if not service_action:
         selected &= available_ids
     page = max(0, int(data.get("direct_account_page") or 0))
@@ -16502,9 +17017,7 @@ async def _show_direct_account_picker(
     page = min(page, last_page)
     await state.update_data(direct_account_ids=sorted(selected), direct_account_page=page)
     await state.set_state(DirectCampaignCreateState.accounts)
-    restricted_count = sum(
-        1 for a in accounts if getattr(a, "spambot_status", None) == "active_restriction"
-    )
+    restricted_count = sum(1 for a in accounts if account_has_spambot_restriction(a))
     picker_text = direct_account_picker_text(
         len(selected),
         len(accounts),
@@ -16513,6 +17026,12 @@ async def _show_direct_account_picker(
         service_action=service_action,
         restricted_count=restricted_count,
     )
+    if excluded_count:
+        picker_text += (
+            f"\nНе подходят для действия: <b>{excluded_count}</b>. "
+            "Исключены ручные паузы, сохранённые ограничения SpamBot "
+            "и отсутствие Premium для запрета копирования."
+        )
     missing_selected = selected - available_ids
     if service_action and missing_selected:
         picker_text += (
@@ -16578,13 +17097,27 @@ async def bulk_select_direct_accounts(
     accounts = await repository.active_owned_accounts(
         require_authorized_session=not settings.dry_run
     )
+    data = await state.get_data()
+    if data.get("direct_operation_kind") in DIRECT_SERVICE_ACTIONS:
+        accounts = [
+            account for account in accounts
+            if service_sender_unavailable_reason(
+                account, str(data["direct_operation_kind"]), live=not settings.dry_run
+            ) is None
+        ]
     if callback.data.endswith(":all"):
         free = [
             int(account.id)
             for account in accounts
-            if getattr(account, "spambot_status", None) != "active_restriction"
+            if not account_has_spambot_restriction(account)
         ]
-        selected = free if free else [int(account.id) for account in accounts]
+        selected = (
+            free
+            if (not settings.dry_run)
+            or data.get("direct_operation_kind") in DIRECT_SERVICE_ACTIONS
+            or free
+            else [int(account.id) for account in accounts]
+        )
     else:
         selected = []
     await state.update_data(direct_account_ids=selected)
@@ -16628,6 +17161,14 @@ async def finish_direct_account_selection(
             direct_campaign_confirmation_text(view),
             direct_campaign_confirmation_menu(campaign.id, launch_token, service_action=True),
         )
+        return
+    try:
+        await direct_messages.validate_sender_accounts(
+            [int(value) for value in data["direct_account_ids"]],
+            operation_kind="message",
+        )
+    except ConflictError as exc:
+        await _safe_callback_answer(callback, operator_error_message(exc), show_alert=True)
         return
     await state.set_state(DirectCampaignCreateState.content)
     await _edit_callback(callback, direct_content_prompt_text(), direct_cancel_menu())
@@ -16723,9 +17264,13 @@ async def open_direct_campaign(
     callback: CallbackQuery,
     direct_messages: DirectMessageService,
 ) -> None:
-    await _safe_callback_answer(callback)
     _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
-    view = await direct_messages.get_campaign_view(int(raw_campaign_id))
+    try:
+        view = await direct_messages.get_campaign_view(int(raw_campaign_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _safe_callback_answer(callback)
     await _edit_callback(
         callback,
         direct_campaign_confirmation_text(view),
@@ -16738,6 +17283,59 @@ async def open_direct_campaign(
     )
 
 
+@router.callback_query(F.data.startswith("dm:campdel:"))
+async def ask_delete_direct_campaign(
+    callback: CallbackQuery,
+    direct_messages: DirectMessageService,
+) -> None:
+    _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
+    campaign_id = int(raw_campaign_id)
+    page = max(0, int(raw_page))
+    try:
+        view = await direct_messages.get_campaign_view(campaign_id)
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _edit_callback(
+        callback,
+        "<b>Убрать сохранённую задачу?</b>\n\n"
+        f"Задача: <b>{escape(view.campaign.name)}</b>\n\n"
+        "Если по задаче уже были запуски, она будет скрыта в архив, а история и отчёты "
+        "сохранятся. Если запусков ещё не было — запись будет удалена.",
+        direct_campaign_delete_menu(campaign_id, page),
+    )
+
+
+@router.callback_query(F.data.startswith("dm:campdelok:"))
+async def confirm_delete_direct_campaign(
+    callback: CallbackQuery,
+    direct_messages: DirectMessageService,
+) -> None:
+    _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
+    campaign_id = int(raw_campaign_id)
+    page = max(0, int(raw_page))
+    try:
+        outcome = await direct_messages.delete_campaign(campaign_id)
+    except (ConflictError, NotFoundError) as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _safe_callback_answer(
+        callback,
+        "Задача удалена" if outcome == "deleted" else "Задача скрыта в архив",
+    )
+    items, total = await direct_messages.list_campaigns(page, DIRECT_MESSAGE_PAGE_SIZE)
+    last_page = max(0, (total - 1) // DIRECT_MESSAGE_PAGE_SIZE)
+    if page > last_page:
+        page = last_page
+        items, total = await direct_messages.list_campaigns(page, DIRECT_MESSAGE_PAGE_SIZE)
+    await _edit_callback(
+        callback,
+        direct_campaigns_text(items, total, page, DIRECT_MESSAGE_PAGE_SIZE),
+        direct_campaigns_menu(items, total, page, DIRECT_MESSAGE_PAGE_SIZE),
+        answer=False,
+    )
+
+
 @router.callback_query(F.data.startswith("dm:campaignrun:"))
 async def confirm_saved_direct_campaign(
     callback: CallbackQuery,
@@ -16746,7 +17344,11 @@ async def confirm_saved_direct_campaign(
 ) -> None:
     _, _, raw_campaign_id, _ = (callback.data or "").split(":")
     campaign_id = int(raw_campaign_id)
-    view = await direct_messages.get_campaign_view(campaign_id)
+    try:
+        view = await direct_messages.get_campaign_view(campaign_id)
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
     launch_token = uuid4().hex[:12]
     await state.clear()
     await state.update_data(
@@ -17141,6 +17743,62 @@ async def search_recipient_report(
     )
 
 
+@router.callback_query(F.data.startswith("rr:x:") | F.data.startswith("rr:xa:"))
+async def set_recipient_blacklist(
+    callback: CallbackQuery,
+    state: FSMContext,
+    direct_messages: DirectMessageService,
+    subscriber_invites: SubscriberInviteService,
+) -> None:
+    _, action, raw_user_id, page, back_page, token = (callback.data or "").split(":")
+    back_callback = report_callback(
+        "v", RecipientReportKind.DIRECTORY, None, RecipientReportFilter.ALL,
+        int(page), int(back_page), token,
+    )
+    context = _recipient_report_context(back_callback)
+    data = await state.get_data()
+    try:
+        query = _recipient_report_query(context, data)
+        user_id = int(normalize_recipient_query(raw_user_id))
+        recipient = await direct_messages.list_subscriber_directory(query=str(user_id), page=0)
+        if not recipient.items:
+            raise NotFoundError("Подписчик удалён из базы.")
+    except (ValueError, ConflictError, NotFoundError) as exc:
+        await _safe_callback_answer(callback, operator_error_message(exc), show_alert=True)
+        return
+
+    item = recipient.items[0]
+    await state.set_state(None)
+    if action == "x" and not item.blacklisted_by_id:
+        identity = f"@{escape(item.username)} · " if item.username else ""
+        await _edit_callback(
+            callback,
+            "<b>Добавить в общий стоп-лист?</b>\n\n"
+            f"{identity}Telegram ID <code>{user_id}</code>\n\n"
+            "Ожидающие задачи для этого человека будут пропущены. "
+            "Запись по ID сохранится при смене username.",
+            recipient_blacklist_menu(f"rr:xa:{user_id}:{page}:{back_page}:{token}", back_callback),
+        )
+        return
+
+    await _safe_callback_answer(callback)
+    notice = "Этот Telegram ID уже в стоп-листе."
+    if not item.blacklisted_by_id:
+        result = await direct_messages.add_blacklist_entries(
+            (user_id,), source="control_bot_subscriber_directory"
+        )
+        await subscriber_invites.refresh_launches(result.affected_invite_launch_ids)
+        notice = (
+            f"Telegram ID <code>{user_id}</code> в стоп-листе. "
+            f"Ожидающих задач пропущено: <b>{result.cancelled_tasks:,}</b>."
+        )
+    report = await _load_recipient_report(context, query, direct_messages, subscriber_invites)
+    await _edit_callback(
+        callback, f"{notice}\n\n{recipient_report_text(report)}",
+        _recipient_report_keyboard(report, context, data), answer=False,
+    )
+
+
 @router.callback_query(F.data.startswith("rr:h:"))
 async def open_recipient_launch_history(
     callback: CallbackQuery, state: FSMContext,
@@ -17419,11 +18077,14 @@ async def set_subscriber_invite_limit(
         return
     raw = (message.text or "").strip().casefold()
     if raw in {"все", "all"}:
-        limit = {
-            SubscriberSegment.ALL: item.member_count,
-            SubscriberSegment.PREMIUM: item.premium_count,
-            SubscriberSegment.NON_PREMIUM: item.non_premium_count,
-        }[segment]
+        limit = min(
+            1_000_000,
+            {
+                SubscriberSegment.ALL: item.member_count,
+                SubscriberSegment.PREMIUM: item.premium_count,
+                SubscriberSegment.NON_PREMIUM: item.non_premium_count,
+            }[segment],
+        )
     else:
         try:
             limit = int(raw.replace(" ", ""))
@@ -17496,10 +18157,15 @@ async def _show_subscriber_invite_account_picker(
         subscriber_invite_account_ids=sorted(selected), subscriber_invite_account_page=page
     )
     await state.set_state(SubscriberInviteCreateState.accounts)
+    restricted_count = sum(1 for a in accounts if account_has_spambot_restriction(a))
     await _edit_callback(
         callback,
         invite_account_picker_text(
-            len(selected), len(accounts), page, DIRECT_MESSAGE_PICKER_PAGE_SIZE
+            len(selected),
+            len(accounts),
+            page,
+            DIRECT_MESSAGE_PICKER_PAGE_SIZE,
+            restricted_count=restricted_count,
         ),
         invite_account_picker(
             accounts,
@@ -17557,7 +18223,19 @@ async def bulk_select_subscriber_invite_accounts(
     accounts = await repository.active_owned_accounts(
         require_authorized_session=not settings.dry_run
     )
-    selected = [int(account.id) for account in accounts] if callback.data.endswith(":all") else []
+    if callback.data.endswith(":all"):
+        free = [
+            int(account.id)
+            for account in accounts
+            if not account_has_spambot_restriction(account)
+        ]
+        selected = (
+            free
+            if (not settings.dry_run) or free
+            else [int(account.id) for account in accounts]
+        )
+    else:
+        selected = []
     await state.update_data(subscriber_invite_account_ids=selected)
     await _show_subscriber_invite_account_picker(callback, state, repository, settings)
 
@@ -17829,11 +18507,68 @@ async def open_subscriber_invite_campaign(
     subscriber_invites: SubscriberInviteService,
 ) -> None:
     _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
-    view = await subscriber_invites.get_campaign_view(int(raw_campaign_id))
+    try:
+        view = await subscriber_invites.get_campaign_view(int(raw_campaign_id))
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
     await _edit_callback(
         callback,
         invite_campaign_text(view),
         invite_campaign_details_menu(int(raw_campaign_id), int(raw_page)),
+    )
+
+
+@router.callback_query(F.data.startswith("inv:campdel:"))
+async def ask_delete_subscriber_invite_campaign(
+    callback: CallbackQuery,
+    subscriber_invites: SubscriberInviteService,
+) -> None:
+    _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
+    campaign_id = int(raw_campaign_id)
+    page = max(0, int(raw_page))
+    try:
+        view = await subscriber_invites.get_campaign_view(campaign_id)
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _edit_callback(
+        callback,
+        "<b>Убрать сохранённое приглашение?</b>\n\n"
+        f"Задача: <b>{escape(view.campaign.name)}</b>\n\n"
+        "Если по задаче уже были запуски, она будет скрыта в архив, а история и отчёты "
+        "сохранятся. Если запусков ещё не было — запись будет удалена.",
+        invite_campaign_delete_menu(campaign_id, page),
+    )
+
+
+@router.callback_query(F.data.startswith("inv:campdelok:"))
+async def confirm_delete_subscriber_invite_campaign(
+    callback: CallbackQuery,
+    subscriber_invites: SubscriberInviteService,
+) -> None:
+    _, _, raw_campaign_id, raw_page = (callback.data or "").split(":")
+    campaign_id = int(raw_campaign_id)
+    page = max(0, int(raw_page))
+    try:
+        outcome = await subscriber_invites.delete_campaign(campaign_id)
+    except (ConflictError, NotFoundError) as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
+    await _safe_callback_answer(
+        callback,
+        "Приглашение удалено" if outcome == "deleted" else "Приглашение скрыто в архив",
+    )
+    campaigns, total = await subscriber_invites.list_campaigns(page, DIRECT_MESSAGE_PAGE_SIZE)
+    last_page = max(0, (total - 1) // DIRECT_MESSAGE_PAGE_SIZE)
+    if page > last_page:
+        page = last_page
+        campaigns, total = await subscriber_invites.list_campaigns(page, DIRECT_MESSAGE_PAGE_SIZE)
+    await _edit_callback(
+        callback,
+        invite_campaigns_text(campaigns, total, page, DIRECT_MESSAGE_PAGE_SIZE),
+        invite_campaigns_menu(campaigns, total, page, DIRECT_MESSAGE_PAGE_SIZE),
+        answer=False,
     )
 
 
@@ -17845,7 +18580,11 @@ async def confirm_subscriber_invite_campaign(
 ) -> None:
     _, _, raw_campaign_id, _ = (callback.data or "").split(":")
     campaign_id = int(raw_campaign_id)
-    view = await subscriber_invites.get_campaign_view(campaign_id)
+    try:
+        view = await subscriber_invites.get_campaign_view(campaign_id)
+    except NotFoundError as exc:
+        await _safe_callback_answer(callback, callback_error_message(exc), show_alert=True)
+        return
     token = uuid4().hex[:12]
     await state.clear()
     await state.update_data(
@@ -17913,6 +18652,7 @@ async def launch_subscriber_invite_campaign(
         launch = await subscriber_invites.launch_campaign(
             campaign_id,
             consent_confirmed=True,
+            request_key=f"inv:{campaign_id}:{token}",
             on_preflight_progress=report_preflight_progress,
         )
         view = await subscriber_invites.get_launch_view(int(launch.id))
@@ -18048,9 +18788,9 @@ def _profile_about_input(value: str) -> str:
     normalized = value.strip()
     if normalized == "-":
         return ""
-    if len(normalized) > 70:
-        raise ValueError("описание Telegram должно быть до 70 символов")
-    return normalized
+    if not normalized:
+        raise ValueError("Отправьте текст описания. Для очистки отправьте «-».")
+    return validate_profile_about(normalized)
 
 
 async def _extract_broadcast_content(
@@ -18383,6 +19123,21 @@ async def _show_accounts(
     account_filter: AccountListFilter | str = AccountListFilter.ALL,
     group_id: int | None = None,
 ) -> None:
+    group_name = None
+    if group_id is not None and group_id > 0:
+        try:
+            group = await repository.get_account_group(group_id)
+            group_name = group.name
+        except NotFoundError:
+            await _edit_callback(
+                callback, "Эта группа удалена. Откройте список и выберите другую группу.",
+                InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="‹ Все аккаунты", callback_data="account:browse:a:all:0",
+                    ),
+                ]]),
+            )
+            return
     try:
         normalized_filter = AccountListFilter(account_filter)
         page = await repository.list_accounts(
@@ -18400,6 +19155,7 @@ async def _show_accounts(
             page,
             filter_label=account_filter_label(normalized_filter),
             group_id=group_id,
+            group_name=group_name,
         ),
         accounts_menu(page, account_filter=normalized_filter, group_id=group_id),
         answer=False,
@@ -18417,7 +19173,15 @@ async def _show_account_details(
     answer: bool = False,
     back_callback: str | None = None,
     groups_callback: str | None = None,
+    include_diagnostics: bool = False,
 ) -> None:
+    back_callback = back_callback or account_list_return(
+        getattr(callback.message, "reply_markup", None)
+    ) or account_browse_data(AccountListFilter.ALL, None, page_number)
+    if groups_callback is None:
+        scope = back_callback.removeprefix("account:browse:")
+        if back_callback.startswith("account:browse:"):
+            groups_callback = f"account:membership:{account_id}:{scope}"
     try:
         account = await account_service.get_account(account_id)
     except NotFoundError as exc:
@@ -18426,6 +19190,23 @@ async def _show_account_details(
     proxy_slot, shared_proxy_accounts, proxy_view = await _account_proxy_summary(
         proxy_service, account_id
     )
+    if include_diagnostics:
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="‹ К аккаунту",
+                callback_data=f"account:view:{account_id}:{back_callback.removeprefix('account:browse:')}",
+            )],
+            [InlineKeyboardButton(text="‹ К списку аккаунтов", callback_data=back_callback)],
+        ])
+    else:
+        markup = account_details_menu(
+            account, page_number,
+            has_proxy=proxy_slot is not None,
+            can_rotate_proxy=bool(proxy_view and proxy_view.has_rotation_url),
+            shared_proxy_accounts=shared_proxy_accounts,
+            back_callback=back_callback,
+            groups_callback=groups_callback,
+        )
     await _edit_callback(
         callback,
         banner
@@ -18434,16 +19215,9 @@ async def _show_account_details(
             proxy_slot=proxy_slot,
             proxy_view=proxy_view,
             shared_proxy_accounts=shared_proxy_accounts,
+            include_diagnostics=include_diagnostics,
         ),
-        account_details_menu(
-            account,
-            page_number,
-            has_proxy=proxy_slot is not None,
-            can_rotate_proxy=bool(proxy_view and proxy_view.has_rotation_url),
-            shared_proxy_accounts=shared_proxy_accounts,
-            back_callback=back_callback,
-            groups_callback=groups_callback,
-        ),
+        markup,
         answer=answer,
     )
 
@@ -18456,12 +19230,17 @@ async def _show_proxies(
 
 
 async def _show_targets(
-    callback: CallbackQuery, repository: AdminRepository, page_number: int
+    callback: CallbackQuery, repository: AdminRepository, page_number: int,
+    *, filter_name: str | None = None,
 ) -> None:
-    page = await repository.list_targets(page_number, PAGE_SIZE)
-    if page.page >= page.pages:
-        page = await repository.list_targets(page.pages - 1, PAGE_SIZE)
-    await _edit_callback(callback, targets_text(page), targets_menu(page), answer=False)
+    if filter_name is None:
+        return_to = target_list_return(getattr(callback.message, "reply_markup", None))
+        filter_name = return_to.split(":")[2] if return_to else "all"
+    page = await repository.list_targets(page_number, PAGE_SIZE, filter_name=filter_name)
+    await _edit_callback(
+        callback, targets_text(page, filter_name=filter_name),
+        targets_menu(page, filter_name=filter_name), answer=False,
+    )
 
 
 async def _show_bad_targets(
@@ -18615,22 +19394,29 @@ async def _edit_callback(
             await _safe_callback_answer(callback)
         return
     if isinstance(reply_markup, InlineKeyboardMarkup):
+        if (callback.data or "").startswith(("account:", "am:", "ag:", "fsm:cancel")):
+            reply_markup = preserve_account_navigation(
+                reply_markup, account_list_return(callback.message.reply_markup),
+            )
+        if (callback.data or "").startswith(("target:", "fsm:cancel")) and not (
+            callback.data or ""
+        ).startswith("target:list:"):
+            reply_markup = preserve_target_navigation(
+                reply_markup, target_list_return(callback.message.reply_markup),
+            )
         reply_markup = polish_markup(reply_markup)
     text = fit_panel_text(text)
     answer_task = asyncio.create_task(_safe_callback_answer(callback)) if answer else None
     api_started_at = start_callback_telegram_api()
     try:
-        await callback.message.edit_text(text, reply_markup=reply_markup)
-    except TelegramBadRequest as exc:
-        if screen_is_uneditable(exc):
-            restored = await callback.message.answer(text, reply_markup=reply_markup)
-            if isinstance(restored, Message):
-                await remember_recovered_panel(restored)
-        elif "message is not modified" not in str(exc).lower():
-            raise
+        updated = await edit_panel_message(
+            callback.message, text, reply_markup,
+            is_current=lambda: callback_is_current(callback),
+        )
+        if updated:
+            mark_callback_screen_updated()
     finally:
         record_callback_telegram_api(api_started_at, operation="edit")
-        mark_callback_screen_updated()
         if answer_task is not None:
             await answer_task
 
@@ -18643,16 +19429,18 @@ async def _safe_callback_answer(
 ) -> bool:
     """Acknowledge a callback while tolerating an update delayed by a restart."""
 
-    return await acknowledge_callback(callback, text, show_alert=show_alert)
+    return await acknowledge_callback(callback, text, show_alert=show_alert, wait=False)
 
 
 async def _remember_origin(callback: CallbackQuery, state: FSMContext) -> None:
     message = getattr(callback, "message", None)
     if isinstance(message, Message):
-        await state.update_data(
-            origin_chat_id=message.chat.id,
-            origin_message_id=message.message_id,
-        )
+        values = {"origin_chat_id": message.chat.id, "origin_message_id": message.message_id}
+        if return_to := account_list_return(message.reply_markup):
+            values["account_list_return"] = return_to
+        if return_to := target_list_return(message.reply_markup):
+            values["target_list_return"] = return_to
+        await state.update_data(**values)
 
 
 async def _edit_origin(bot: Bot, state: FSMContext, text: str, reply_markup: object) -> None:
@@ -18665,6 +19453,8 @@ async def _edit_origin_data(
     text: str,
     reply_markup: object,
 ) -> None:
+    reply_markup = preserve_account_navigation(reply_markup, data.get("account_list_return"))
+    reply_markup = preserve_target_navigation(reply_markup, data.get("target_list_return"))
     chat_id = data.get("origin_chat_id")
     message_id = data.get("origin_message_id")
     if chat_id is None or message_id is None:

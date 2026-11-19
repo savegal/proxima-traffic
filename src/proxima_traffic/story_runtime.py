@@ -3,28 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
 from datetime import timedelta
+from itertools import islice
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import Integer, case, false, func, or_, select, text, true, update
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import OperationalError
 
 from proxima_traffic.account_state import session_fingerprint
 from proxima_traffic.blacklist_import import subscriber_blacklisted_condition
 from proxima_traffic.db import is_transient_sqlite_lock
+from proxima_traffic.direct_actions import account_has_spambot_restriction
 from proxima_traffic.gateways import (
     DirectRecipient,
     GatewayError,
     PermanentGatewayError,
+    StoryDelivery,
+    StoryViewResult,
     TemporaryGatewayError,
 )
 from proxima_traffic.models import (
     Account,
     AccountStatus,
+    ProxyAssignment,
+    ProxyEndpoint,
+    ProxyStatus,
     StoryCampaignStatus,
+    StoryExecutionReceipt,
     StoryTaggingAccount,
     StoryTaggingCampaign,
     StoryTaggingMentionState,
@@ -41,6 +51,8 @@ from proxima_traffic.models import (
     ensure_utc,
     utc_now,
 )
+from proxima_traffic.story_content import STORY_REACTIONS
+from proxima_traffic.worker_supervision import WorkerIterationReporter, WorkerSupervisor
 
 logger = logging.getLogger(__name__)
 CONTENTION_CODES = frozenset({"account_busy", "account_operation_busy", "account_pacing"})
@@ -53,9 +65,14 @@ ACCOUNT_CODES = frozenset(
         "account_restricted",
         "session_unavailable",
         "premium_required",
+        "story_mentions_require_premium",
     }
 )
-WAIT_CODES = frozenset({"flood_wait", "story_daily_limit_reached", "account_restricted"})
+WAIT_CODES = frozenset({
+    "flood_wait", "story_daily_limit_reached", "story_slots_full", "account_restricted",
+    "story_weekly_limit_reached", "story_monthly_limit_reached",
+})
+GLOBAL_WAIT_CODES = frozenset({"flood_wait", "account_restricted"})
 
 
 def release_story_task(task) -> None:
@@ -68,7 +85,22 @@ async def lock_story_queue(session) -> None:
     await session.execute(text("BEGIN IMMEDIATE"))
 
 
-async def story_accounts(session, account_ids):
+def story_sender_unavailable(account, settings):
+    if account.status != AccountStatus.ACTIVE or account.operator_paused:
+        return "аккаунт выключен или приостановлен"
+    if not settings.dry_run:
+        if not account.ownership_confirmed:
+            return "владение аккаунтом не подтверждено"
+        if not account.authorized or not account.session_encrypted:
+            return "нет действующей авторизованной сессии"
+        if account.api_id is None or not account.api_hash_encrypted:
+            return "не сохранены API-реквизиты сессии"
+        if account_has_spambot_restriction(account):
+            return "аккаунт ограничен по данным @SpamBot"
+    return None
+
+
+async def story_accounts(session, account_ids, settings=None):
     query = select(Account).where(
         Account.status == AccountStatus.ACTIVE, Account.operator_paused.is_(False)
     )
@@ -79,6 +111,13 @@ async def story_accounts(session, account_ids):
     accounts = list((await session.scalars(query.order_by(Account.id))).all())
     if not accounts or (account_ids is not None and len(accounts) != len(set(account_ids))):
         raise ValueError("Выбранные аккаунты недоступны или приостановлены")
+    if settings is not None:
+        valid = [a for a in accounts if story_sender_unavailable(a, settings) is None]
+        if not valid or (account_ids is not None and len(valid) != len(accounts)):
+            raise ValueError(
+                "У выбранных аккаунтов нет подтверждённого владения или рабочей сессии"
+            )
+        accounts = valid
     return accounts
 
 
@@ -89,10 +128,90 @@ def validate_story_name(name: str) -> str:
     return name
 
 
+def story_request_signature(parameters):
+    return hashlib.sha256(json.dumps(
+        parameters, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode()).hexdigest()
+
+
+async def existing_story_request(session, Campaign, request_key, signature):
+    if request_key is None:
+        return None
+    if not 1 <= len(request_key) <= 100:
+        raise ValueError("Некорректный ключ подтверждения заказа")
+    existing = await session.scalar(select(Campaign).where(Campaign.request_key == request_key))
+    if existing is not None:
+        if existing.request_signature != signature:
+            raise ValueError("Ключ подтверждения уже использован для других параметров")
+        return existing.id
+    return None
+
+
+async def insert_story_tasks(session, Task, rows):
+    # Python ORM instances for one million recipients can exhaust a laptop's
+    # memory. Keep inserts below even SQLite's conservative bind limit.
+    iterator = iter(rows)
+    while batch := list(islice(iterator, 50)):
+        await session.execute(insert(Task).values(batch))
+
+
+def recent_story_mentions(simulated, cooldown_days):
+    """Global recipient protection for mentions; uncertain requests get at least one day."""
+    ids = func.json_each(case(
+        (StoryExecutionReceipt.confirmed_units > 0,
+         StoryExecutionReceipt.tagged_subscriber_ids_json),
+        else_=StoryExecutionReceipt.requested_subscriber_ids_json,
+    )).table_valued("value").alias("recent_story_mentions")
+    telegram_json = case(
+        (StoryExecutionReceipt.confirmed_units > 0,
+         StoryExecutionReceipt.tagged_telegram_user_ids_json),
+        else_=StoryExecutionReceipt.requested_telegram_user_ids_json,
+    )
+    telegram_ids = func.json_each(telegram_json).table_valued("value").alias(
+        "recent_story_telegram_ids"
+    )
+    now = utc_now()
+    recent = or_(
+        (StoryExecutionReceipt.confirmed_units > 0)
+        & (StoryExecutionReceipt.created_at > now - timedelta(days=cooldown_days))
+        & (cooldown_days > 0),
+        (StoryExecutionReceipt.confirmed_units == 0)
+        & (StoryExecutionReceipt.quota_units > 0)
+        & (StoryExecutionReceipt.created_at > now - timedelta(days=max(1, cooldown_days))),
+    )
+    conditions = (
+        StoryExecutionReceipt.kind == "tagging", recent,
+        or_(StoryExecutionReceipt.simulated == simulated,
+            StoryExecutionReceipt.simulated.is_(None)),
+    )
+    local = select(ids.c.value.cast(Integer)).select_from(StoryExecutionReceipt).join(
+        ids, true()
+    ).where(*conditions, func.json_array_length(telegram_json) == 0)
+    stable = select(Subscriber.id).select_from(StoryExecutionReceipt).join(
+        telegram_ids, true()
+    ).join(Subscriber, Subscriber.telegram_user_id == telegram_ids.c.value.cast(Integer)).where(
+        *conditions
+    )
+    return local.union(stable)
+
+
+def story_receipt_sender(account):
+    """An imported account can get a new local ID but retain its Telegram identity."""
+    telegram_id = account.telegram_user_id
+    return or_(
+        StoryExecutionReceipt.account_id == account.id,
+        StoryExecutionReceipt.sender_telegram_user_id == telegram_id
+        if telegram_id is not None and telegram_id > 0 else false(),
+    )
+
+
 class StoryWorker:
     """Short serialized claims, renewable leases and fenced outcome writes."""
 
-    def __init__(self, session_factory, gateway, settings, *, viewing=False, concurrency=1):
+    def __init__(
+        self, session_factory, gateway, settings, *,
+        viewing=False, concurrency=1, supervisor: WorkerSupervisor | None = None,
+    ):
         self._session_factory = session_factory
         self._gateway = gateway
         self._settings = settings
@@ -101,18 +220,30 @@ class StoryWorker:
         self._worker_id = f"stories-{uuid4().hex[:12]}"
         self._stop_event = asyncio.Event()
         self._tasks = []
+        self._supervisor = supervisor or WorkerSupervisor()
         self.Task = StoryViewerTask if viewing else StoryTaggingTask
         self.Campaign = StoryViewerCampaign if viewing else StoryTaggingCampaign
         self.Link = StoryViewerAccount if viewing else StoryTaggingAccount
         self.Status = StoryViewerTaskStatus if viewing else StoryTaskStatus
         self.CampaignStatus = StoryViewerCampaignStatus if viewing else StoryCampaignStatus
 
+    @property
+    def kind(self):
+        return "viewer" if self._viewing else "tagging"
+
+    def _receipt_key(self, task):
+        return f"{self.kind}:{task.id}:{ensure_utc(task.created_at).isoformat()}"
+
     def start(self):
         if not self._settings.worker_enabled:
             return
         if self.is_stopped():
             self._stop_event.clear()
-            self._tasks = [asyncio.create_task(self._run_loop()) for _ in range(self._concurrency)]
+            name = "story-viewer" if self._viewing else "story-tagging"
+            self._tasks = [
+                self._supervisor.start(f"{name}-{index + 1}", self._run_loop)
+                for index in range(self._concurrency)
+            ]
 
     def stop(self):
         self._stop_event.set()
@@ -125,18 +256,26 @@ class StoryWorker:
     def is_stopped(self):
         return not self._tasks or all(task.done() for task in self._tasks)
 
-    async def _run_loop(self):
+    async def _run_loop(self, reporter: WorkerIterationReporter | None = None):
         while not self._stop_event.is_set():
             try:
-                if not await self._process_next_task():
+                processed = await self._process_next_task()
+                if reporter is not None:
+                    await reporter()
+                if not processed:
                     await asyncio.sleep(3)
             except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Story queue iteration failed")
+                raise
+            except Exception as exc:
+                if isinstance(exc, OperationalError) and is_transient_sqlite_lock(exc):
+                    logger.warning("Story queue waits for a busy SQLite writer")
+                else:
+                    logger.exception("Story queue iteration failed")
+                    if reporter is not None:
+                        await reporter(exc)
                 await asyncio.sleep(3)
 
-    async def _complete(self, session):
+    def _completed_campaign(self):
         pending = (
             select(self.Task.id)
             .where(
@@ -145,12 +284,29 @@ class StoryWorker:
             )
             .exists()
         )
+        return (self.Campaign.status == self.CampaignStatus.ACTIVE) & ~pending
+
+    def _expired_task(self, now):
+        return (self.Task.status == self.Status.RUNNING) & or_(
+            self.Task.lease_until.is_(None), self.Task.lease_until <= now,
+        )
+
+    def _due_tasks(self, now):
+        return (
+            select(self.Task, self.Campaign)
+            .join(self.Campaign, self.Campaign.id == self.Task.campaign_id)
+            .where(
+                self.Task.status == self.Status.QUEUED,
+                self.Task.scheduled_for <= now,
+                self.Campaign.status == self.CampaignStatus.ACTIVE,
+                self.Campaign.enabled.is_(True),
+            )
+        )
+
+    async def _complete(self, session):
         await session.execute(
             update(self.Campaign)
-            .where(
-                self.Campaign.status == self.CampaignStatus.ACTIVE,
-                ~pending,
-            )
+            .where(self._completed_campaign())
             .values(status=self.CampaignStatus.COMPLETED)
         )
 
@@ -159,18 +315,39 @@ class StoryWorker:
             return None
         now = utc_now()
         async with self._session_factory() as session:
+            has_work = await session.scalar(select(or_(
+                self._due_tasks(now).exists(),
+                select(self.Task.id).where(self._expired_task(now)).exists(),
+                select(self.Campaign.id).where(self._completed_campaign()).exists(),
+            )))
+            if not has_work:
+                return None
+        async with self._session_factory() as session:
             await lock_story_queue(session)
+            now = utc_now()
+            await session.execute(
+                update(self.Task).where(
+                    self._expired_task(now),
+                    self.Task.dispatch_started_at.is_(None),
+                    self.Task.attempt_count < self.Task.max_attempts,
+                ).values(
+                    status=self.Status.QUEUED, scheduled_for=now,
+                    lease_owner=None, lease_token=None, lease_until=None,
+                    error_code="lease_recovered",
+                    error="Подготовка прервана до обращения к Telegram",
+                )
+            )
             # An expired execution may already have reached Telegram. Never
             # automatically publish or react again after losing that evidence.
             await session.execute(
                 update(self.Task)
-                .where(
-                    self.Task.status == self.Status.RUNNING,
-                    or_(self.Task.lease_until.is_(None), self.Task.lease_until <= now),
-                )
+                .where(self._expired_task(now))
                 .values(
                     status=self.Status.FAILED,
-                    error_code="delivery_unconfirmed",
+                    error_code=case(
+                        (self.Task.dispatch_started_at.is_not(None), "delivery_unconfirmed"),
+                        else_="preparation_attempts_exhausted",
+                    ),
                     error="Процесс прерван; результат Telegram неизвестен. Автоповтор отключён.",
                     finished_at=now,
                     lease_owner=None,
@@ -181,17 +358,7 @@ class StoryWorker:
             await self._complete(session)
             candidates = (
                 await session.execute(
-                    select(self.Task, self.Campaign)
-                    .join(
-                        self.Campaign,
-                        self.Campaign.id == self.Task.campaign_id,
-                    )
-                    .where(
-                        self.Task.status == self.Status.QUEUED,
-                        self.Task.scheduled_for <= now,
-                        self.Campaign.status == self.CampaignStatus.ACTIVE,
-                        self.Campaign.enabled.is_(True),
-                    )
+                    self._due_tasks(now)
                     .order_by(self.Task.scheduled_for, self.Task.id)
                     .limit(32)
                 )
@@ -222,10 +389,35 @@ class StoryWorker:
                         .order_by(self.Link.id)
                     )
                 ).all()
+                links = [
+                    (link, account) for link, account in links
+                    if story_sender_unavailable(account, self._settings) is None
+                ]
+                if links and not self._settings.dry_run and self._settings.account_require_proxy:
+                    assignment_keys = tuple(f"account:{account.id}" for _, account in links)
+                    healthy_keys = set(
+                        await session.scalars(
+                            select(ProxyAssignment.assignment_key)
+                            .join(ProxyEndpoint, ProxyEndpoint.id == ProxyAssignment.proxy_id)
+                            .where(
+                                ProxyAssignment.assignment_key.in_(assignment_keys),
+                                ProxyEndpoint.enabled.is_(True),
+                                ProxyEndpoint.status == ProxyStatus.HEALTHY,
+                            )
+                        )
+                    )
+                    links = [
+                        (link, account)
+                        for link, account in links
+                        if f"account:{account.id}" in healthy_keys
+                    ]
                 if not links:
                     campaign.status = self.CampaignStatus.PAUSED
                     task.error_code = "no_available_accounts"
-                    task.error = "Нет активных аккаунтов. Включите аккаунт и возобновите кампанию."
+                    task.error = (
+                        "Нет доступных аккаунтов с подтверждённым владением, рабочей сессией, "
+                        "прокси и без ограничений @SpamBot. Проверьте аккаунты и возобновите заказ."
+                    )
                     deferred.add(campaign.id)
                     continue
                 eligible = []
@@ -256,6 +448,21 @@ class StoryWorker:
                             last_column >= now.replace(hour=0, minute=0, second=0, microsecond=0),
                         )
                     )
+                    receipt_daily = await session.scalar(
+                        select(func.coalesce(func.sum(StoryExecutionReceipt.quota_units), 0))
+                        .where(
+                            StoryExecutionReceipt.kind == self.kind,
+                            story_receipt_sender(account),
+                            or_(
+                                StoryExecutionReceipt.simulated == campaign.simulated,
+                                StoryExecutionReceipt.simulated.is_(None),
+                            ),
+                            StoryExecutionReceipt.created_at >= now.replace(
+                                hour=0, minute=0, second=0, microsecond=0
+                            ),
+                        )
+                    )
+                    daily = max(int(daily or 0), int(receipt_daily or 0))
                     ready_at = now
                     if max(count, daily or 0) >= campaign.daily_limit_per_account:
                         ready_at = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -273,7 +480,21 @@ class StoryWorker:
                             )
                         )
                     )
-                    ready_at = max(ready_at, cooldown or now, next_action or now)
+                    receipt_next = ensure_utc(await session.scalar(
+                        select(func.max(StoryExecutionReceipt.next_action_at)).where(
+                            story_receipt_sender(account),
+                            StoryExecutionReceipt.kind == self.kind,
+                            StoryExecutionReceipt.simulated == campaign.simulated,
+                        )
+                    ))
+                    next_action = max(next_action or now, receipt_next or now)
+                    send_reservation = ensure_utc(account.send_reservation_until)
+                    ready_at = max(
+                        ready_at,
+                        cooldown or now,
+                        next_action or now,
+                        send_reservation or now,
+                    )
                     ready_times.append(ready_at)
                     if ready_at > now:
                         continue
@@ -318,6 +539,8 @@ class StoryWorker:
                 task.account_id = account.id
                 task.started_at = now
                 task.finished_at = None
+                task.dispatch_started_at = None
+                task.error = task.error_code = None
                 task.attempt_count += 1
                 await session.commit()
                 return task, campaign, link, account, daily
@@ -342,6 +565,11 @@ class StoryWorker:
                     return
 
     async def _audience(self, session, campaign, ids):
+        repeat_guard = (
+            ~Subscriber.id.in_(recent_story_mentions(
+                campaign.simulated, campaign.contact_cooldown_days
+            )) if not self._viewing else true()
+        )
         return list(
             (
                 await session.scalars(
@@ -355,6 +583,7 @@ class StoryWorker:
                         SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id,
                         Subscriber.do_not_contact.is_(False),
                         ~subscriber_blacklisted_condition(),
+                        repeat_guard,
                     )
                     .order_by(Subscriber.id)
                 )
@@ -390,6 +619,7 @@ class StoryWorker:
                 or not sender
                 or sender.status != AccountStatus.ACTIVE
                 or sender.operator_paused
+                or story_sender_unavailable(sender, self._settings) is not None
             ):
                 raise TemporaryGatewayError("Запуск отменён до отправки", code="dispatch_cancelled")
             cooldown = ensure_utc(sender.cooldown_until)
@@ -408,13 +638,35 @@ class StoryWorker:
                 excluded = tuple(
                     (
                         await session.scalars(
-                            select(StoryViewerRecord.story_id).where(
+                            select(StoryViewerRecord.story_id)
+                            .join(StoryViewerCampaign,
+                                  StoryViewerCampaign.id == StoryViewerRecord.campaign_id)
+                            .where(
                                 StoryViewerRecord.account_id == account.id,
                                 StoryViewerRecord.subscriber_id == sub.id,
+                                or_(
+                                    StoryViewerCampaign.simulated == campaign.simulated,
+                                    StoryViewerCampaign.simulated.is_(None),
+                                ),
                             )
                         )
                     ).all()
                 )
+                receipt_ids = await session.scalars(
+                    select(StoryExecutionReceipt.story_ids_json).where(
+                        StoryExecutionReceipt.kind == "viewer",
+                        story_receipt_sender(account),
+                        or_(StoryExecutionReceipt.subscriber_id == sub.id,
+                            StoryExecutionReceipt.telegram_user_id == sub.telegram_user_id),
+                        or_(
+                            StoryExecutionReceipt.simulated == campaign.simulated,
+                            StoryExecutionReceipt.simulated.is_(None),
+                        ),
+                    )
+                )
+                excluded = tuple(sorted(set(excluded).union(
+                    story_id for raw in receipt_ids for story_id in json.loads(raw)
+                )))
                 recipient = DirectRecipient(
                     telegram_user_id=sub.telegram_user_id, username=sub.username
                 )
@@ -426,7 +678,12 @@ class StoryWorker:
                     )
 
         async def before_send():
-            await self._before_dispatch(task, campaign, link, account, [s.id for s in subscribers])
+            await self._before_dispatch(
+                task, campaign, link, account, [s.id for s in subscribers],
+                reserve_units=(
+                    max(1, campaign.daily_limit_per_account - daily) if self._viewing else 1
+                ),
+            )
 
         if self._viewing:
             return await self._gateway.view_peer_stories(
@@ -448,7 +705,9 @@ class StoryWorker:
             before_send=before_send,
         ), subscribers
 
-    async def _before_dispatch(self, claimed, campaign, link, account, subscriber_ids):
+    async def _before_dispatch(
+        self, claimed, campaign, link, account, subscriber_ids, *, reserve_units=1
+    ):
         """Recheck ownership and operator changes after uploads/resolution, before each RPC."""
         async with self._session_factory() as session:
             await lock_story_queue(session)
@@ -472,6 +731,8 @@ class StoryWorker:
                 or not sender
                 or sender.status != AccountStatus.ACTIVE
                 or sender.operator_paused
+                or story_sender_unavailable(sender, self._settings) is not None
+                or current.simulated != self._settings.dry_run
                 or session_fingerprint(sender) != session_fingerprint(account)
             ):
                 raise TemporaryGatewayError("Запуск отменён до отправки", code="dispatch_cancelled")
@@ -487,6 +748,33 @@ class StoryWorker:
                 raise PermanentGatewayError(
                     "Получатель исключён перед отправкой", code="recipient_excluded"
                 )
+            if task.dispatch_started_at is None:
+                task.dispatch_started_at = now
+                statement = insert(StoryExecutionReceipt).values(
+                    receipt_key=self._receipt_key(task), kind=self.kind,
+                    campaign_id=campaign.id, campaign_name=campaign.name, task_id=task.id,
+                    account_id=account.id,
+                    sender_telegram_user_id=account.telegram_user_id,
+                    subscriber_id=task.subscriber_id if self._viewing else None,
+                    telegram_user_id=audience[0].telegram_user_id if self._viewing else None,
+                    simulated=campaign.simulated, quota_units=reserve_units, confirmed_units=0,
+                    requested_subscriber_ids_json=json.dumps(subscriber_ids),
+                    requested_telegram_user_ids_json=json.dumps(
+                        [subscriber.telegram_user_id for subscriber in audience]
+                    ),
+                    created_at=now,
+                )
+                await session.execute(statement.on_conflict_do_update(
+                    index_elements=[StoryExecutionReceipt.receipt_key],
+                    set_={
+                        "created_at": now, "quota_units": reserve_units, "account_id": account.id,
+                        "sender_telegram_user_id": account.telegram_user_id,
+                        "requested_telegram_user_ids_json": json.dumps(
+                            [subscriber.telegram_user_id for subscriber in audience]
+                        ),
+                    },
+                ))
+                await session.commit()
 
     async def _process_next_task(self):
         claimed = await self._claim()
@@ -498,15 +786,18 @@ class StoryWorker:
         subscribers = []
         error = None
         cancelled = False
+        interrupted = False
         try:
             async with asyncio.timeout(180):
                 result, subscribers = await self._execute(task, campaign, link, account, daily)
         except asyncio.CancelledError:
             cancelled = True
+            interrupted = True
             error = PermanentGatewayError(
                 "Выполнение прервано; результат неизвестен", code="delivery_unconfirmed"
             )
         except GatewayError as exc:
+            interrupted = exc.code == "account_operation_lease_lost"
             error = (
                 PermanentGatewayError(
                     "Право выполнения потеряно; результат Telegram неизвестен",
@@ -516,10 +807,21 @@ class StoryWorker:
                 else exc
             )
         except Exception:
+            interrupted = True
             logger.exception("Story task %s execution failed", task.id)
             error = PermanentGatewayError(
                 "Не удалось подтвердить результат выполнения", code="delivery_unconfirmed"
             )
+        if interrupted and error is not None and error.code == "delivery_unconfirmed":
+            async with self._session_factory() as session:
+                dispatched = await session.scalar(select(self.Task.dispatch_started_at).where(
+                    self.Task.id == task.id
+                ))
+            if dispatched is None:
+                error = TemporaryGatewayError(
+                    "Подготовка прервана до изменения Telegram", code="preparation_failed",
+                    retry_after=15,
+                )
         try:
             # Retry only the DB write, never the Telegram operation.
             for attempt in range(4):
@@ -551,11 +853,52 @@ class StoryWorker:
             assignment = await session.get(self.Link, link.id)
             sender = await session.get(Account, account.id)
             if result is not None:
+                if not isinstance(result, StoryViewResult if self._viewing else StoryDelivery):
+                    result = None
+                    error = PermanentGatewayError(
+                        "Шлюз вернул неверный тип результата истории", code="delivery_unconfirmed"
+                    )
+            if result is None and error is None:
+                error = PermanentGatewayError(
+                    "Шлюз не вернул результат истории", code="delivery_unconfirmed"
+                )
+            if result is not None:
                 if result.simulated != campaign.simulated:
                     error = PermanentGatewayError(
                         "Режим результата не совпадает с кампанией", code="execution_mode_changed"
                     )
                 elif self._viewing:
+                    expected = await session.get(Subscriber, task.subscriber_id)
+                    ids_valid = isinstance(result.viewed_story_ids, (tuple, list))
+                    ids = tuple(result.viewed_story_ids) if ids_valid else ()
+                    valid = (
+                        expected is not None
+                        and result.telegram_user_id == expected.telegram_user_id
+                        and ids_valid
+                        and type(result.stories_viewed) is int
+                        and type(result.stories_found) is int
+                        and type(result.reaction_sent) is bool
+                        and all(type(i) is int and i > 0 for i in ids)
+                        and result.stories_viewed == len(ids) == len(set(ids))
+                        and result.stories_found >= len(ids)
+                        and (not result.reaction_sent or (
+                            campaign.send_reaction and result.reacted_story_id in ids
+                            and result.reaction_emoji in (
+                                STORY_REACTIONS if campaign.reaction_emoji == "random"
+                                else campaign.reaction_emoji.split(",")
+                            )
+                        ))
+                        and (result.reaction_sent or (
+                            result.reaction_emoji is None and result.reacted_story_id is None
+                        ))
+                    )
+                    if not valid:
+                        error = PermanentGatewayError(
+                            "Результат не соответствует получателю или ID историй",
+                            code="delivery_unconfirmed",
+                        )
+                        result = None
+                if self._viewing and result is not None and error is None:
                     task.stories_found = result.stories_found
                     task.stories_viewed = result.stories_viewed
                     task.reaction_sent = result.reaction_sent
@@ -564,11 +907,15 @@ class StoryWorker:
                         self.Status.SUCCEEDED if result.stories_viewed else self.Status.SKIPPED
                     )
                     error = result.error
-                    if assignment:
-                        assignment.last_view_at = now
+                    if assignment and result.stories_viewed:
+                        event_at = ensure_utc(task.dispatch_started_at) or now
+                        previous = ensure_utc(assignment.last_view_at)
+                        if previous is None or previous.date() != event_at.date():
+                            assignment.views_today = assignment.reactions_today = 0
+                        assignment.last_view_at = event_at
                         assignment.views_today += result.stories_viewed
                         assignment.reactions_today += int(result.reaction_sent)
-                    for story_id in result.viewed_story_ids:
+                    for story_id in result.viewed_story_ids if sender is not None else ():
                         await session.execute(
                             insert(StoryViewerRecord)
                             .values(
@@ -587,14 +934,20 @@ class StoryWorker:
                         )
                     if error:
                         task.status = self.Status.FAILED
-                elif result.story_id > 0 and (
+                elif not self._viewing and result is not None and error is None and (
+                    type(result.story_id) is int and result.story_id > 0
+                    and type(result.tagged_count) is int
+                ) and (
                     (
                         result.tagged_subscriber_ids is None
                         and result.tagged_count == len(subscribers)
                     )
                     or (
                         result.tagged_subscriber_ids is not None
-                        and result.tagged_count == len(set(result.tagged_subscriber_ids))
+                        and isinstance(result.tagged_subscriber_ids, (tuple, list))
+                        and all(type(i) is int and i > 0 for i in result.tagged_subscriber_ids)
+                        and result.tagged_count == len(result.tagged_subscriber_ids)
+                        == len(set(result.tagged_subscriber_ids))
                         and result.tagged_count > 0
                         and set(result.tagged_subscriber_ids) <= {s.id for s in subscribers}
                     )
@@ -602,7 +955,11 @@ class StoryWorker:
                     task.status = self.Status.SUCCEEDED
                     task.story_id, task.story_url = result.story_id, result.story_url
                     if assignment:
-                        assignment.last_story_at = now
+                        event_at = ensure_utc(task.dispatch_started_at) or now
+                        previous = ensure_utc(assignment.last_story_at)
+                        if previous is None or previous.date() != event_at.date():
+                            assignment.stories_today = 0
+                        assignment.last_story_at = event_at
                         assignment.stories_today += 1
                     for sub in subscribers:
                         if (
@@ -620,7 +977,7 @@ class StoryWorker:
                             )
                             .on_conflict_do_nothing()
                         )
-                else:
+                elif not self._viewing and error is None:
                     error = PermanentGatewayError(
                         "Telegram не подтвердил историю и все отметки", code="delivery_unconfirmed"
                     )
@@ -637,21 +994,36 @@ class StoryWorker:
                 # Partial success is persisted, and must never be retried on a
                 # different account. The failure remains visible to the operator.
                 partial = result is not None
-                if sender and error.code in WAIT_CODES:
-                    until = now + timedelta(seconds=max(1, error.retry_after or 500))
+                pause_error = error
+                if isinstance(error.__cause__, GatewayError):
+                    pause_error = error.__cause__
+                if sender and pause_error.code in GLOBAL_WAIT_CODES:
+                    until = now + timedelta(seconds=max(1, pause_error.retry_after or 500))
                     if not sender.cooldown_until or ensure_utc(sender.cooldown_until) < until:
                         sender.cooldown_until = until
-                        sender.cooldown_reason = error.code
-                if sender and error.code in ACCOUNT_CODES:
-                    if error.code == "premium_required":
+                        sender.cooldown_reason = pause_error.code
+                elif assignment and pause_error.code in WAIT_CODES:
+                    until = now + timedelta(seconds=max(1, pause_error.retry_after or 500))
+                    assignment.next_action_at = max(
+                        ensure_utc(assignment.next_action_at) or now, until
+                    )
+                account_error = error if error.code in ACCOUNT_CODES else pause_error
+                if sender and account_error.code in ACCOUNT_CODES:
+                    if account_error.code in {"premium_required", "story_mentions_require_premium"}:
                         if assignment:
                             assignment.enabled = False
-                    elif error.code != "account_restricted" or not error.retryable:
+                    elif account_error.code != "account_restricted" or not account_error.retryable:
                         sender.status = AccountStatus.PAUSED
-                        if error.code in {"account_dead", "account_unauthorized"}:
+                        if account_error.code in {
+                            "account_dead", "account_unauthorized", "account_identity_mismatch"
+                        }:
                             sender.authorized = False
-                        sender.cooldown_reason = error.code
-                        sender.last_error = error.safe_message[:1000]
+                        sender.cooldown_reason = account_error.code
+                        sender.last_error = account_error.safe_message[:500]
+                if error.code in {"story_mentions_disabled", "execution_mode_changed"}:
+                    current = await session.get(self.Campaign, campaign.id)
+                    if current:
+                        current.status = self.CampaignStatus.PAUSED
                 rotate = error.code in ACCOUNT_CODES or error.code in WAIT_CODES
                 if rotate and not partial:
                     task.attempt_count = max(0, task.attempt_count - 1)
@@ -666,6 +1038,9 @@ class StoryWorker:
                     task.attempt_count = max(0, task.attempt_count - 1)
                 elif retry and task.attempt_count >= task.max_attempts and not rotate:
                     retry = False
+                if error.code == "story_mentions_disabled":
+                    task.attempt_count = max(0, task.attempt_count - 1)
+                    retry = True
                 if retry:
                     task.status = self.Status.QUEUED
                     task.scheduled_for = now + timedelta(
@@ -680,22 +1055,85 @@ class StoryWorker:
                             "privacy_restricted",
                             "recipient_unavailable",
                             "recipient_unresolvable",
+                            "recipient_blacklisted",
                         }
                         else self.Status.FAILED
                     )
             else:
                 task.error = task.error_code = None
+                if self._viewing and result is not None:
+                    if not result.stories_viewed:
+                        task.error_code = (
+                            "stories_already_viewed" if result.has_active_stories
+                            else "no_active_stories"
+                        )
+                        task.error = (
+                            "Истории уже просмотрены этим аккаунтом"
+                            if result.has_active_stories else "Нет доступных активных историй"
+                        )
+                    elif result.result_code == "story_reaction_already_set":
+                        task.error_code = result.result_code
+                        task.error = "Просмотры подтверждены; такая реакция уже была установлена"
                 if (
                     not self._viewing
                     and result is not None
-                    and result.tagged_count < len(subscribers)
+                    and result.tagged_count < len(json.loads(task.tagged_subscriber_ids_json))
                 ):
                     task.error_code = "recipients_excluded"
-                    missing = len(subscribers) - result.tagged_count
+                    missing = len(json.loads(task.tagged_subscriber_ids_json)) - result.tagged_count
                     task.error = f"Не отмечено недоступных получателей: {missing}"
             if task.status != self.Status.QUEUED:
                 task.finished_at = now
             release_story_task(task)
+            await self._save_receipt(
+                session, task, campaign, account, result, subscribers,
+                next_action_at=assignment.next_action_at if assignment else None,
+            )
             await session.flush()
             await self._complete(session)
             await session.commit()
+
+    async def _save_receipt(
+        self, session, task, campaign, account, result, subscribers, *, next_action_at=None
+    ):
+        key = self._receipt_key(task)
+        receipt = await session.scalar(select(StoryExecutionReceipt).where(
+            StoryExecutionReceipt.receipt_key == key
+        ))
+        if receipt is None:
+            receipt = StoryExecutionReceipt(
+                receipt_key=key, kind=self.kind, campaign_id=campaign.id,
+                campaign_name=campaign.name, task_id=task.id, account_id=task.account_id,
+                sender_telegram_user_id=account.telegram_user_id,
+                subscriber_id=task.subscriber_id if self._viewing else None,
+                simulated=campaign.simulated, quota_units=0, confirmed_units=0,
+                created_at=utc_now(),
+            )
+            session.add(receipt)
+        confirmed = (
+            task.stories_viewed if self._viewing else int(task.status == self.Status.SUCCEEDED)
+        )
+        receipt.confirmed_units = confirmed
+        receipt.error_code = task.error_code
+        unknown = task.error_code in {
+            "delivery_unconfirmed", "execution_mode_changed"
+        } and task.dispatch_started_at is not None
+        receipt.quota_units = max(receipt.quota_units, 1) if unknown else confirmed
+        receipt.next_action_at = next_action_at
+        if result is not None and confirmed:
+            if self._viewing:
+                receipt.telegram_user_id = result.telegram_user_id
+                receipt.story_ids_json = json.dumps(result.viewed_story_ids)
+                receipt.reaction_sent = result.reaction_sent
+                receipt.reaction_emoji = result.reaction_emoji
+            else:
+                receipt.story_id = result.story_id
+                receipt.tagged_subscriber_ids_json = json.dumps(
+                    result.tagged_subscriber_ids if result.tagged_subscriber_ids is not None
+                    else [subscriber.id for subscriber in subscribers]
+                )
+                tagged_ids = set(json.loads(receipt.tagged_subscriber_ids_json))
+                receipt.tagged_telegram_user_ids_json = json.dumps([
+                    subscriber.telegram_user_id for subscriber in subscribers
+                    if subscriber.id in tagged_ids
+                ])

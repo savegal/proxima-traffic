@@ -8,6 +8,7 @@ from math import ceil
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from proxima_traffic.bot.subscriber_overview_ui import SUBSCRIBER_OVERVIEW_CALLBACK
 from proxima_traffic.bot.ui import (
     page_summary,
     screen_title,
@@ -15,7 +16,11 @@ from proxima_traffic.bot.ui import (
     themed_keyboard,
     wizard_title,
 )
-from proxima_traffic.direct_actions import DIRECT_SERVICE_ACTIONS, service_action_label
+from proxima_traffic.direct_actions import (
+    DIRECT_SERVICE_ACTIONS,
+    account_has_spambot_restriction,
+    service_action_label,
+)
 from proxima_traffic.direct_messages import (
     DirectCampaignView,
     DirectLaunchView,
@@ -45,15 +50,15 @@ def direct_messages_home_text(dashboard: DirectMessageDashboard) -> str:
     if dashboard.subscriber_count == 0:
         next_step = "Импортируйте первую базу подписчиков."
     elif dashboard.campaign_count == 0:
-        next_step = "Создайте ЛС-рассылку: выберите сегмент, отправителей и готовый пост."
+        next_step = "Создайте автоудаление: выберите таймер, получателей и выполняющие аккаунты."
     elif dashboard.active_launches:
         next_step = "Откройте «Запуски», чтобы посмотреть прогресс и понятные причины пропусков."
     else:
         next_step = "Можно создать новый запуск или повторно использовать сохранённую задачу."
     lines = [
         screen_title(
-            "Личные сообщения",
-            f"Текущий режим: {'симуляция' if dashboard.simulated else 'реальная отправка'}",
+            "Автоудаление",
+            f"Текущий режим: {'симуляция' if dashboard.simulated else 'реальное выполнение'}",
         ),
         "",
         section("База подписчиков"),
@@ -70,14 +75,14 @@ def direct_messages_home_text(dashboard: DirectMessageDashboard) -> str:
         f" · выполняется: <b>{dashboard.running_tasks:,}</b>",
         "",
         section("Результаты"),
-        f"Отправлено и подтверждено: <b>{live_successes:,}</b>",
+        f"Настроек диалогов подтверждено: <b>{dashboard.service_succeeded_tasks:,}</b>",
         f"Пропущено: <b>{dashboard.skipped_tasks:,}</b>"
         f" · ошибок: <b>{max(0, dashboard.failed_tasks - dashboard.uncertain_tasks):,}</b>",
         f"Не подтверждено: <b>{dashboard.uncertain_tasks:,}</b>",
     ]
-    if dashboard.service_succeeded_tasks:
+    if live_successes:
         lines.append(
-            f"Настроек диалогов подтверждено: <b>{dashboard.service_succeeded_tasks:,}</b>"
+            f"ЛС-сообщений отправлено и подтверждено: <b>{live_successes:,}</b>"
         )
     if dashboard.simulated_succeeded_tasks or dashboard.simulated:
         lines.append(f"Симуляция: <b>{dashboard.simulated_succeeded_tasks:,}</b>")
@@ -105,8 +110,9 @@ def direct_messages_home_text(dashboard: DirectMessageDashboard) -> str:
 def direct_messages_home_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="＋ Создать ЛС-рассылку", callback_data="dm:new")],
-            [InlineKeyboardButton(text="◷ Автоудаление", callback_data="dm:service:new")],
+            [InlineKeyboardButton(
+                text="＋ Настроить автоудаление", callback_data="dm:service:new",
+            )],
             [
                 InlineKeyboardButton(text="База подписчиков", callback_data="dm:lists:0"),
                 InlineKeyboardButton(text="↓ Импортировать", callback_data="dm:import"),
@@ -120,6 +126,7 @@ def direct_messages_home_menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Приглашения", callback_data="inv:home"),
             ],
             [InlineKeyboardButton(text="◷ Карантин получателей", callback_data="dm:quarantine:0")],
+            [InlineKeyboardButton(text="ЛС-рассылка сообщением", callback_data="dm:new")],
             [
                 InlineKeyboardButton(
                     text="✓ Получатели / результаты", callback_data="rr:v:d:0:s:0:0:0"
@@ -149,7 +156,11 @@ def direct_service_action_text() -> str:
         "у выполняющего аккаунта.\n\n"
         "Получателей ищем по @username с проверкой Telegram ID. "
         "Если настройка уже установлена, нового сервисного сообщения не будет. "
-        "Получение push-уведомления человеком проверить нельзя."
+        "Получение push-уведомления человеком проверить нельзя.\n\n"
+        "Таймер 1/7/30 дней — срок жизни новых сообщений, а не ожидание до "
+        "повторного действия. Сам по себе он не выключается. Для следующего изменения "
+        "выберите другой срок или выключение в том же диалоге; автоматического "
+        "выключения и включения подряд нет."
     )
 
 
@@ -186,7 +197,7 @@ def direct_quarantine_text(
     recipients: list[Subscriber], total: int, page: int, *, notice: str | None = None
 ) -> str:
     parts = [
-        screen_title("Карантин получателей ЛС"),
+        screen_title("Карантин получателей"),
         f"Исключено из новых запусков: <b>{total:,}</b>. Страница {page + 1}.",
         "Повторная проверка только читает свежие данные Telegram через исходный аккаунт отказа. "
         "Сообщения не отправляются, Stars не списываются. Импорт и ожидание не снимают карантин. "
@@ -234,7 +245,7 @@ def direct_quarantine_menu(
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton(text="↻ Обновить", callback_data=f"dm:quarantine:{page}")])
-    rows.append([InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")])
+    rows.append([InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -242,8 +253,9 @@ def direct_blacklist_text(total: int) -> str:
     return (
         screen_title("Глобальный стоп-лист", "Запрет по Telegram ID и @username") + "\n\n"
         f"Сейчас в стоп-листе: <b>{total:,}</b> записей.\n\n"
-        "Этим людям сервис не будет писать в ЛС, приглашать в канал или группу и не будет "
-        "отмечать их в рассылках по чатам или комментариях. Запрет проверяется при "
+        "Этим людям сервис не будет писать в ЛС, менять настройки диалога, приглашать "
+        "в канал или группу, просматривать/отмечать их в историях и упоминать в рассылках "
+        "по чатам или комментариях. Запрет проверяется при "
         "выборе аудитории и ещё раз "
         "перед самой отправкой. Он действует и для ID и @username, которых пока нет в базе."
     )
@@ -253,7 +265,7 @@ def direct_blacklist_menu(
     *,
     add_callback: str = "dm:blacklist:add",
     back_callback: str = "dm:home",
-    back_text: str = "‹ К личным сообщениям",
+    back_text: str = "‹ К автоудалению",
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -447,6 +459,9 @@ def subscriber_import_progress_text(
 def subscriber_import_result_menu(list_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(
+                text="＋ Настроить автоудаление", callback_data="dm:service:new",
+            )],
             [
                 InlineKeyboardButton(
                     text="↗ Создать ЛС-рассылку",
@@ -460,7 +475,7 @@ def subscriber_import_result_menu(list_id: int) -> InlineKeyboardMarkup:
                 )
             ],
             [InlineKeyboardButton(text="Открыть базу", callback_data=f"dm:list:{list_id}:0")],
-            [InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")],
+            [InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")],
         ]
     )
 
@@ -487,7 +502,7 @@ def subscriber_lists_text(
         lines.append("<b>С чего начать</b>\nИмпортируйте первый JSONL-файл.")
     else:
         lines.append(
-            "\n<i>Откройте базу, чтобы сразу создать ЛС-рассылку или приглашение в свой канал.</i>"
+            "\n<i>Откройте базу, чтобы настроить автоудаление или создать приглашение.</i>"
         )
     return "\n".join(lines)
 
@@ -516,7 +531,7 @@ def subscriber_lists_menu(
         [
             [InlineKeyboardButton(text="↓ Импортировать базу", callback_data="dm:import")],
             [InlineKeyboardButton(text="↻ Обновить список", callback_data=f"dm:lists:{page}")],
-            [InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")],
+            [InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -550,8 +565,13 @@ def subscriber_list_details_text(item: SubscriberList) -> str:
 
 
 def subscriber_list_details_menu(item: SubscriberList, page: int) -> InlineKeyboardMarkup:
-    rows = []
+    rows = [[InlineKeyboardButton(
+        text="Результаты по базе", callback_data=SUBSCRIBER_OVERVIEW_CALLBACK,
+    )]]
     if item.status == SubscriberListStatus.READY and item.member_count:
+        rows.append([InlineKeyboardButton(
+            text="＋ Настроить автоудаление", callback_data="dm:service:new",
+        )])
         rows.append(
             [
                 InlineKeyboardButton(
@@ -573,7 +593,7 @@ def subscriber_list_details_menu(item: SubscriberList, page: int) -> InlineKeybo
             [InlineKeyboardButton(text="↓ Дополнить базу", callback_data="dm:import")],
             [InlineKeyboardButton(text="⌕ Люди / поиск в общей базе",
                                   callback_data="rr:v:b:0:a:0:0:0")],
-            [InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")],
+            [InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -641,6 +661,7 @@ def direct_segment_text(item: SubscriberList, *, service_action: bool = False) -
         f"Общая база: <b>{item.member_count:,}</b> человек\n\n"
         f"☆ Premium: <b>{item.premium_count:,}</b>\n"
         f"Обычные: <b>{item.non_premium_count:,}</b>\n"
+        f"С @username: <b>{item.username_count:,}</b>\n"
         "Статус Premium неизвестен: "
         f"<b>{max(0, item.member_count - item.premium_count - item.non_premium_count):,}</b>\n\n"
         "Выберите сегмент. «Все» включает людей с неизвестным статусом Premium."
@@ -682,7 +703,7 @@ def direct_limit_text(segment: SubscriberSegment, *, service_action: bool = Fals
         _direct_wizard_title(3, service_action) + "\n\n"
         f"Сегмент: <b>{segment_label}</b>.\n"
         "Введите количество получателей от 1 до 1 000 000. Можно написать "
-        "<code>все</code> — будет взят весь доступный сегмент."
+        "<code>все</code> — будет взято до 1 000 000 человек из доступного сегмента."
         + ("\nДля сервисных действий подходят только люди с @username." if service_action else "")
     )
 
@@ -693,8 +714,13 @@ def direct_cooldown_text(*, service_action: bool = False) -> str:
             _direct_wizard_title(4, True) + "\n\n"
             "Как долго не обращаться к одному человеку повторно? "
             "Защита общая для ЛС и сервисных действий.\n\n"
+            "Выбранная пауза проверяется по последнему подтверждённому действию "
+            "с человеком, независимо от аккаунта. «Без паузы» убирает только эту "
+            "защиту. Неизвестный результат блокирует новое обращение минимум на сутки.\n\n"
             "Интервалы действий каждого аккаунта: случайные 60–600 секунд. "
-            "После FloodWait — минимум 500 секунд или дольше по требованию Telegram."
+            "Это интервалы программы, Telegram не публикует универсальный срок "
+            "безопасного повтора. После FloodWait — минимум 500 секунд "
+            "или дольше по требованию Telegram."
         )
     return (
         _direct_wizard_title(4) + "\n\n"
@@ -737,7 +763,11 @@ def direct_account_picker_text(
         "со свободным дневным лимитом; паузы и ограничения Telegram соблюдаются."
         + (
             "\nКаждый человек закрепляется за одним выбранным аккаунтом. "
-            "При ошибке или паузе аккаунт автоматически не заменяется."
+            "При повторном запуске прежний аккаунт сохраняется, если он снова выбран. "
+            "Таймер относится только к диалогу этой пары. "
+            "При ошибке или паузе аккаунт автоматически не заменяется. "
+            "Для автоудаления Premium не требуется. "
+            "Подключение выполняется согласно настройкам прокси."
             if service_action
             else ""
         )
@@ -766,7 +796,7 @@ def direct_account_picker(
     visible_accounts = accounts[start : start + page_size]
     rows = []
     for account in visible_accounts:
-        restricted = getattr(account, "spambot_status", None) == "active_restriction"
+        restricted = account_has_spambot_restriction(account)
         badge = " ⛔ [Спамблок]" if restricted else ""
         label = f"{'✓' if int(account.id) in selected_ids else '○'} {account.label[:22]}{badge}"
         rows.append(
@@ -892,7 +922,7 @@ def direct_campaigns_text(
     items: list[DirectCampaign], total: int, page: int, page_size: int
 ) -> str:
     lines = [
-        screen_title("Сохранённые задачи ЛС", page_summary(total, page, page_size)),
+        screen_title("Сохранённые задачи", page_summary(total, page, page_size)),
         "",
     ]
     for campaign in items:
@@ -912,7 +942,7 @@ def direct_campaigns_text(
     if not items:
         lines.append(
             "<b>С чего начать</b>\n"
-            "Создайте ЛС-рассылку — после подтверждения её можно будет запускать повторно."
+            "Настройте автоудаление — сохранённую задачу можно будет запускать повторно."
         )
     else:
         lines.append(
@@ -942,9 +972,12 @@ def direct_campaigns_menu(
         rows.append(nav)
     rows.extend(
         [
+            [InlineKeyboardButton(
+                text="＋ Настроить автоудаление", callback_data="dm:service:new",
+            )],
             [InlineKeyboardButton(text="↗ Создать ЛС-рассылку", callback_data="dm:new")],
             [InlineKeyboardButton(text="↻ Обновить список", callback_data=f"dm:campaigns:{page}")],
-            [InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")],
+            [InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -973,7 +1006,32 @@ def direct_campaign_details_menu(
             ],
             [
                 InlineKeyboardButton(
+                    text="× Удалить / архивировать",
+                    callback_data=f"dm:campdel:{campaign_id}:{page}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="‹ К сохранённым задачам", callback_data=f"dm:campaigns:{page}"
+                )
+            ],
+        ]
+    )
+
+
+def direct_campaign_delete_menu(campaign_id: int, page: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="× Да, убрать задачу",
+                    callback_data=f"dm:campdelok:{campaign_id}:{page}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="‹ Отмена",
+                    callback_data=f"dm:campaign:{campaign_id}:{page}",
                 )
             ],
         ]
@@ -984,7 +1042,7 @@ def direct_launches_text(
     items: list[DirectLaunchView], total: int, page: int, page_size: int
 ) -> str:
     lines = [
-        screen_title("Запуски ЛС", page_summary(total, page, page_size)),
+        screen_title("Запуски автоудаления и ЛС", page_summary(total, page, page_size)),
         "",
     ]
     icons = {
@@ -1046,7 +1104,7 @@ def direct_launches_menu(
     rows.extend(
         [
             [InlineKeyboardButton(text="↻ Обновить список", callback_data=f"dm:launches:{page}")],
-            [InlineKeyboardButton(text="‹ К личным сообщениям", callback_data="dm:home")],
+            [InlineKeyboardButton(text="‹ К автоудалению", callback_data="dm:home")],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1248,9 +1306,15 @@ def direct_service_confirmation_text(view: DirectCampaignView) -> str:
     segment = (
         "только Premium" if campaign.segment == SubscriberSegment.PREMIUM else "все с @username"
     )
-    accounts = "\n".join(f"• {escape(label)}" for label in view.account_labels[:12])
-    if len(view.account_ids) > 12:
-        accounts += f"\nЕщё аккаунтов: {len(view.account_ids) - 12}"
+    accounts = "\n".join(f"• {escape(label[:40])}" for label in view.account_labels[:8])
+    if len(view.account_ids) > 8:
+        accounts += f"\nЕщё аккаунтов: {len(view.account_ids) - 8}"
+    connection = (
+        "Подключение: <b>обязательный прокси</b>."
+        if view.proxy_required else
+        "Подключение: <b>прокси необязателен</b>; при его недоступности "
+        "допускается прямое подключение."
+    )
     return (
         screen_title("Проверьте сервисное действие", "Перед созданием задач") + "\n\n"
         f"Действие: <b>{action}</b>\n"
@@ -1261,10 +1325,15 @@ def direct_service_confirmation_text(view: DirectCampaignView) -> str:
         f"На паузе повтора: <b>{view.recent_count:,}</b> · занято: <b>{view.reserved_count:,}</b>\n"
         f"Повторное обращение через: <b>{campaign.contact_cooldown_days} дн.</b>\n\n"
         f"<b>Выбранные аккаунты · {len(view.account_ids)}</b>\n{accounts}\n\n"
+        f"{connection}\n"
         "Интервалы: <b>60–600 секунд</b> на аккаунт, случайные, включая первое действие.\n"
         "FloodWait: минимум <b>500 секунд</b>; более долгие требования Telegram соблюдаются.\n"
         "Автозамены аккаунтов нет. Общий стоп-лист действует.\n\n"
         "Текст и вложения не отправляются. Уже установленная настройка будет пропущена. "
+        "Таймер не истекает сам: повторить то же значение через 1/7/30 дней "
+        "недостаточно для нового сервисного сообщения. Для изменения нужен другой срок "
+        "или выключение с того же аккаунта после выбранной паузы. "
+        "Изменение таймера влияет на удаление новых сообщений у обоих участников. "
         "В отчёте отдельно покажем подтверждённые настройки и сервисные сообщения. "
         "Push-уведомление и прочтение человеком проверить нельзя."
     )
@@ -1317,6 +1386,21 @@ def direct_service_launch_text(view: DirectLaunchView) -> str:
     )
     if view.next_scheduled_for is not None and view.queued:
         lines.append(f"Ближайшая задача: <b>{_direct_date_time(view.next_scheduled_for)}</b>")
+    if view.sender_states:
+        lines.extend(["", "<b>По аккаунтам</b>"])
+        for sender in view.sender_states[:8]:
+            lines.append(
+                f"• {escape(sender.label[:30])} · успешно {sender.succeeded:,} · "
+                f"ждут {sender.queued + sender.running:,} · "
+                f"ошибок {sender.failed:,} · пропусков {sender.skipped:,}"
+            )
+            if sender.reason:
+                reason = escape(failure_label(sender.reason))
+                if sender.resume_at is not None:
+                    reason += f" · проверка не раньше {_direct_date_time(sender.resume_at)}"
+                lines.append(f"  {reason}")
+        if len(view.sender_states) > 8:
+            lines.append(f"Ещё аккаунтов: {len(view.sender_states) - 8}")
     if view.issues:
         lines.extend(["", "<b>Причины и паузы</b>"])
         lines.extend(
@@ -1386,6 +1470,9 @@ def direct_launch_details_menu(view: DirectLaunchView, page: int) -> InlineKeybo
                 )
             ]
         )
+    rows.append([InlineKeyboardButton(
+        text="Результаты по базе", callback_data=SUBSCRIBER_OVERVIEW_CALLBACK,
+    )])
     rows.append([InlineKeyboardButton(text="‹ К запускам", callback_data=f"dm:launches:{page}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

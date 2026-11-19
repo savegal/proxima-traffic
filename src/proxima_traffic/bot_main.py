@@ -372,6 +372,7 @@ async def _run_control_bot(
         runner,
         settings,
         worker_id=f"bot-subscriber-invites-{uuid4().hex[:10]}",
+        proxy_service=proxy_service,
     )
     story_tagging = StoryTaggingService(
         database.session_factory,
@@ -383,9 +384,6 @@ async def _run_control_bot(
         gateway,
         settings,
     )
-    if settings.worker_enabled:
-        story_tagging.start()
-        story_viewer.start()
     blacklist_parser = ChatBlacklistParser(database.session_factory, gateway, settings)
     run_queue = RunQueue(
         database.session_factory,
@@ -429,6 +427,9 @@ async def _run_control_bot(
     worker_supervisor = WorkerSupervisor(
         alert_sender=send_worker_health_alert if settings.bot_log_chat_id is not None else None
     )
+    if settings.worker_enabled:
+        story_tagging.start(supervisor=worker_supervisor)
+        story_viewer.start(supervisor=worker_supervisor)
     commands_task = asyncio.create_task(_set_control_bot_commands(bot), name="control-bot-commands")
     dispatcher = create_dispatcher(
         admin_ids,

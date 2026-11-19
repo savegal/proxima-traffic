@@ -9,23 +9,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from proxima_traffic.bot.story_viewer_ui import (
-    story_viewer_campaign_keyboard,
-    story_viewer_campaign_text,
-    story_viewer_confirm_keyboard,
     story_viewer_delays_keyboard,
     story_viewer_emoji_keyboard,
     story_viewer_home_keyboard,
     story_viewer_home_text,
-    story_viewer_limits_keyboard,
-    story_viewer_list_keyboard,
     story_viewer_reaction_keyboard,
-    story_viewer_targets_keyboard,
 )
 from proxima_traffic.config import Settings
 from proxima_traffic.gateways import (
-    DirectRecipient,
     DryRunGateway,
-    PermanentGatewayError,
     StoryViewResult,
     TemporaryGatewayError,
 )
@@ -33,7 +25,6 @@ from proxima_traffic.models import (
     Account,
     AccountStatus,
     StoryViewerAccount,
-    StoryViewerCampaign,
     StoryViewerCampaignStatus,
     StoryViewerRecord,
     StoryViewerTask,
@@ -44,7 +35,6 @@ from proxima_traffic.models import (
     SubscriberListStatus,
 )
 from proxima_traffic.story_viewer import (
-    StoryViewerCampaignView,
     StoryViewerDashboard,
     StoryViewerService,
     StoryViewerWorker,
@@ -283,7 +273,7 @@ async def test_worker_flood_wait_rotates_account_without_dropping_task(
             first_call = False
             raise TemporaryGatewayError("Flood wait 300s", retry_after=300, code="flood_wait")
         return StoryViewResult(
-            telegram_user_id=123,
+            telegram_user_id=kwargs["recipient"].telegram_user_id,
             stories_found=1,
             stories_viewed=1,
             reaction_sent=True,
@@ -380,6 +370,8 @@ def test_story_viewer_ui_presentation():
         total_stories_viewed=82,
         total_reactions_sent=45,
         simulated=False,
+        live_views=82,
+        live_reactions=45,
     )
     home_text = story_viewer_home_text(dashboard)
     assert "Просмотр и реакции на истории" in home_text

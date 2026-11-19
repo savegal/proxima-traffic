@@ -8,6 +8,8 @@ from sqlalchemy import create_engine, inspect, text
 
 from proxima_traffic.config import get_settings
 from proxima_traffic.db import Database
+from proxima_traffic.maintenance import inspect_sqlite
+from proxima_traffic.migration_config import migration_config
 from proxima_traffic.models import (
     Account,
     ActionKind,
@@ -96,7 +98,8 @@ def test_legacy_story_campaigns_are_paused_without_guessing_delivery_mode(tmp_pa
                 "VALUES (1, 'old', 'READY', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
             ))
             connection.execute(text(
-                "INSERT INTO story_tagging_campaigns (name, subscriber_list_id, media_path, status) "
+                "INSERT INTO story_tagging_campaigns "
+                "(name, subscriber_list_id, media_path, status) "
                 "VALUES ('old tags', 1, 'story.jpg', 'ACTIVE')"
             ))
             connection.execute(text(
@@ -304,9 +307,13 @@ def test_service_action_migration_preserves_ordinary_direct_history(
                 ) == ("Legacy message", "message", None)
                 assert tuple(
                     connection.execute(
-                        text("SELECT external_message_id, result_code FROM direct_message_tasks")
+                        text(
+                            "SELECT external_message_id, result_code, "
+                            "previous_auto_delete_seconds, confirmed_auto_delete_seconds, "
+                            "setting_checked_at FROM direct_message_tasks"
+                        )
                     ).one()
-                ) == (777, None)
+                ) == (777, None, None, None, None)
         finally:
             engine.dispose()
     finally:
@@ -382,8 +389,7 @@ def test_invite_snapshot_migration_preserves_history_without_inventing_evidence(
         get_settings.cache_clear()
 
 
-def test_create_schema_runs_data_migrations_and_serializes_first_start(tmp_path) -> None:
-    """Fresh app instances must receive seed data without a startup race."""
+def test_create_schema_serializes_first_start_without_operator_data(tmp_path) -> None:
 
     database_path = tmp_path / "fresh.db"
     database_url = f"sqlite+aiosqlite:///{database_path.as_posix()}"
@@ -404,14 +410,38 @@ def test_create_schema_runs_data_migrations_and_serializes_first_start(tmp_path)
                 revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
                 return [
                     count,
-                    int(revision == "0081_story_execution_reliability"),
+                    int(revision == "0085_subscriber_monetization_upgrades"),
                     int(await first.ready()),
                 ]
         finally:
             await first.dispose()
             await second.dispose()
 
-    assert asyncio.run(initialize()) == [1057, 1, 1]
+    assert asyncio.run(initialize()) == [0, 1, 1]
+    assert inspect_sqlite(database_url).healthy
+
+
+def test_upgrade_preserves_existing_stop_list_rows(tmp_path) -> None:
+    path = tmp_path / "existing-stop-list.db"
+    database_url = f"sqlite+aiosqlite:///{path.as_posix()}"
+    config = migration_config()
+    config.attributes["database_url"] = database_url
+    command.upgrade(config, "0051_global_mention_blacklist")
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO mention_blacklist_entries VALUES (?, ?, ?)",
+                (12345, "operator", "2025-01-01 12:00:00"),
+            )
+        command.upgrade(config, "head")
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT telegram_user_id, source, created_at FROM mention_blacklist_entries"
+            ).one() == (12345, "operator", "2025-01-01 12:00:00")
+    finally:
+        engine.dispose()
+    assert inspect_sqlite(database_url).healthy
 
 
 def test_migrate_to_head_if_needed_skips_a_database_that_is_already_ready(tmp_path) -> None:

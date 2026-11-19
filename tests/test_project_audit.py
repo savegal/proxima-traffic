@@ -130,7 +130,8 @@ async def test_bundled_migrations_create_and_validate_a_database_outside_the_che
     package.mkdir(parents=True)
     shutil.copy2(root / "alembic.ini", package / "_alembic.ini")
     shutil.copytree(
-        root / "migrations", package / "_migrations", ignore=shutil.ignore_patterns("__pycache__")
+        root / "migrations", package / "_migrations",
+        ignore=shutil.ignore_patterns("__pycache__", "data"),
     )
     monkeypatch.setattr(paths, "__file__", str(package / "migration_config.py"))
     database = Database(f"sqlite+aiosqlite:///{tmp_path / 'isolated.db'}")

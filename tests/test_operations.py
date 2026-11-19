@@ -23,6 +23,8 @@ from proxima_traffic.models import (
     ChannelCommentRule,
     DirectCampaign,
     DirectLaunch,
+    MentionBlacklistEntry,
+    MentionBlacklistUsernameEntry,
     ProxyAssignment,
     ProxyEndpoint,
     ProxyGroup,
@@ -540,7 +542,7 @@ async def test_media_gc_preserves_referenced_files_and_requires_explicit_apply(
     assert recent.exists()
 
 
-async def test_clean_database_keeps_accounts_proxies_and_chats_only(
+async def test_clean_database_keeps_accounts_proxies_chats_and_stop_list(
     app: FastAPI,
     tmp_path,
 ) -> None:
@@ -582,6 +584,8 @@ async def test_clean_database_keeps_accounts_proxies_and_chats_only(
                     target_id=target.id,
                     enabled=True,
                 ),
+                MentionBlacklistEntry(telegram_user_id=12345, source="operator"),
+                MentionBlacklistUsernameEntry(username="excluded_user", source="manual"),
             ]
         )
         await session.commit()
@@ -599,6 +603,8 @@ async def test_clean_database_keeps_accounts_proxies_and_chats_only(
         "proxy_groups": 1,
         "proxy_endpoints": 1,
         "proxy_assignments": 1,
+        "mention_blacklist_entries": 1,
+        "mention_blacklist_usernames": 1,
         "targets": 1,
     }
     assert inspect_sqlite(f"sqlite+aiosqlite:///{destination}").healthy is True
@@ -607,10 +613,12 @@ async def test_clean_database_keeps_accounts_proxies_and_chats_only(
         assert connection.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM campaign_runs").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM target_lists").fetchone()[0] == 0
-        blacklist_count = connection.execute(
-            "SELECT COUNT(*) FROM mention_blacklist_entries"
-        ).fetchone()[0]
-        assert blacklist_count == 1057
+        assert connection.execute(
+            "SELECT telegram_user_id, source FROM mention_blacklist_entries"
+        ).fetchall() == [(12345, "operator")]
+        assert connection.execute(
+            "SELECT username, source FROM mention_blacklist_usernames"
+        ).fetchall() == [("excluded_user", "manual")]
         target = connection.execute(
             "SELECT is_standalone, approved_by_operator FROM targets WHERE chat_ref = '@clean_chat'"
         ).fetchone()

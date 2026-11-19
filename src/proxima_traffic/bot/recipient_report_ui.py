@@ -5,10 +5,12 @@ from html import escape
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from proxima_traffic.bot.ui import screen_title, themed_keyboard
-from proxima_traffic.direct_actions import DIRECT_SERVICE_ACTIONS
+from proxima_traffic.direct_actions import DIRECT_SERVICE_ACTIONS, auto_delete_period_label
 from proxima_traffic.failure_policy import failure_label
 from proxima_traffic.models import DirectMessageTaskStatus, ensure_utc
 from proxima_traffic.recipient_reports import (
+    SERVICE_CHANGE_RESULTS,
+    SERVICE_NOTIFICATION_RESULT,
     RecipientReportFilter,
     RecipientReportKind,
     RecipientReportPage,
@@ -37,12 +39,19 @@ def _result_label(item: RecipientResult, kind: RecipientReportKind) -> str:
         if item.already_participant:
             return "уже состоял в группе / канале"
         if item.operation_kind in DIRECT_SERVICE_ACTIONS:
+            if item.result_code not in SERVICE_CHANGE_RESULTS:
+                return "успешный статус · подтверждение изменения не сохранено"
             return (
                 "настройка и сервисное сообщение подтверждены"
-                if item.result_code == "service_notification_confirmed"
+                if item.result_code == SERVICE_NOTIFICATION_RESULT
+                and (item.external_message_id or 0) > 0
                 else "настройка подтверждена · сервисное сообщение не подтверждено"
             )
-        return "ЛС отправлено и подтверждено" if kind == RecipientReportKind.DIRECT else "приглашён"
+        if kind == RecipientReportKind.INVITE:
+            return "приглашён"
+        if item.operation_kind == "message" and (item.external_message_id or 0) > 0:
+            return "ЛС отправлено и подтверждено"
+        return "успешный статус · подтверждение доставки не сохранено"
     label = {
         DirectMessageTaskStatus.QUEUED: "в очереди",
         DirectMessageTaskStatus.RUNNING: "в работе",
@@ -63,7 +72,7 @@ def recipient_report_text(report: RecipientReportPage) -> str:
         "Общая база · люди"
         if directory
         else (
-            "Получатели ЛС"
+            "Получатели ЛС и настроек"
             if report.kind == RecipientReportKind.DIRECT
             else "Получатели приглашений"
         )
@@ -74,12 +83,14 @@ def recipient_report_text(report: RecipientReportPage) -> str:
         else ("По всем сохранённым запускам" if not directory else "Поиск и история человека")
     )
     filters = {
-        RecipientReportFilter.SUCCESS: "Подтверждённые результаты ЛС"
+        RecipientReportFilter.SUCCESS: "Подтверждённые результаты"
         if report.kind == RecipientReportKind.DIRECT
         else "Новые приглашённые",
         RecipientReportFilter.ALL: "Все результаты",
         RecipientReportFilter.ALREADY_PARTICIPANT: "Уже были участниками",
         RecipientReportFilter.SIMULATED: "Успешные симуляции",
+        RecipientReportFilter.SERVICE_NOTIFICATION: "Сервисные сообщения проверены в диалоге",
+        RecipientReportFilter.SERVICE_UNCHANGED: "Настройка уже была установлена",
     }
     lines = [screen_title(title, scope)]
     if not directory:
@@ -106,6 +117,10 @@ def recipient_report_text(report: RecipientReportPage) -> str:
         if directory:
             if item.do_not_contact:
                 text += "\nВ списке «не писать»"
+            if item.blacklisted_by_id:
+                text += "\nСтоп-лист по Telegram ID"
+            elif item.blacklisted_by_username:
+                text += "\nСтоп-лист по @username"
             if item.quarantine_code:
                 text += "\nКарантин ЛС: " + escape(failure_label(item.quarantine_code))
         else:
@@ -116,9 +131,29 @@ def recipient_report_text(report: RecipientReportPage) -> str:
                 else "отправитель не сохранён"
             )
             text += f"\nЗапуск #{item.launch_id} · {sender}"
+            if item.operation_kind == "auto_delete":
+                if item.auto_delete_seconds is not None:
+                    text += "\nЗапрошено: " + auto_delete_period_label(item.auto_delete_seconds)
+                if item.confirmed_auto_delete_seconds is not None:
+                    previous = (
+                        auto_delete_period_label(item.previous_auto_delete_seconds)
+                        if item.previous_auto_delete_seconds is not None else "не сохранено"
+                    )
+                    text += (
+                        f"\nТаймер: {previous} → "
+                        + auto_delete_period_label(item.confirmed_auto_delete_seconds)
+                    )
+                checked = ensure_utc(item.setting_checked_at)
+                if checked is not None:
+                    text += f"\nПроверен: {checked:%d.%m %H:%M:%S} UTC"
+            if (
+                item.result_code == SERVICE_NOTIFICATION_RESULT
+                and (item.external_message_id or 0) > 0
+            ):
+                text += f"\nID сервисного сообщения: <code>{item.external_message_id}</code>"
             finished = ensure_utc(item.finished_at)
             if finished is not None:
-                text += f" · {finished:%d.%m %H:%M} UTC"
+                text += f"\nЗавершено: {finished:%d.%m %H:%M} UTC"
         lines.append(text)
     if not report.items:
         lines.append("Совпадений нет." if report.query else "В этом списке пока нет получателей.")
@@ -128,6 +163,14 @@ def recipient_report_text(report: RecipientReportPage) -> str:
         )
     lines.append("Username может меняться. Telegram ID — основной идентификатор человека.")
     return "\n\n".join(lines)
+
+
+@themed_keyboard
+def recipient_blacklist_menu(confirmation: str, back_callback: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Подтвердить по ID", callback_data=confirmation)],
+        [InlineKeyboardButton(text="‹ Назад", callback_data=back_callback)],
+    ])
 
 
 @themed_keyboard
@@ -157,22 +200,16 @@ def recipient_report_menu(
     rows = []
     if report.kind == RecipientReportKind.DIRECTORY:
         for item in report.items:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"ЛС · {item.telegram_user_id}",
-                        callback_data=(
-                            f"rr:h:d:{item.telegram_user_id}:{report.page}:{back_page}:{token}"
-                        ),
-                    ),
-                    InlineKeyboardButton(
-                        text="Приглашения",
-                        callback_data=(
-                            f"rr:h:i:{item.telegram_user_id}:{report.page}:{back_page}:{token}"
-                        ),
-                    ),
-                ]
-            )
+            ref = f"{item.telegram_user_id}:{report.page}:{back_page}:{token}"
+            row = [
+                InlineKeyboardButton(
+                    text=f"ЛС · {item.telegram_user_id}", callback_data=f"rr:h:d:{ref}"
+                ),
+                InlineKeyboardButton(text="Приглашения", callback_data=f"rr:h:i:{ref}"),
+            ]
+            if not item.blacklisted_by_id:
+                row.append(InlineKeyboardButton(text="В стоп-лист", callback_data=f"rr:x:{ref}"))
+            rows.append(row)
     elif report.launch_id is None:
         for launch_id in dict.fromkeys(item.launch_id for item in report.items):
             prefix = "dm" if report.kind == RecipientReportKind.DIRECT else "inv"
@@ -258,6 +295,15 @@ def recipient_report_menu(
                 if filter_ != report.result_filter
             ]
         )
+        if report.kind == RecipientReportKind.DIRECT:
+            rows.append([
+                InlineKeyboardButton(text=label, callback_data=callback("v", 0, filter_))
+                for filter_, label in (
+                    (RecipientReportFilter.SERVICE_NOTIFICATION, "Сервисное сообщение"),
+                    (RecipientReportFilter.SERVICE_UNCHANGED, "Без изменения"),
+                )
+                if filter_ != report.result_filter
+            ])
     rows.extend(detail_rows)
     if report.kind == RecipientReportKind.DIRECTORY and len(report.items) > 5 and report.pages > 1:
         rows.append([button.model_copy() for button in nav])

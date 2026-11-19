@@ -516,6 +516,11 @@ class PreflightService:
                 for pair in pairs
                 if pair.readiness.telegram_title
             }
+            telegram_types = {
+                pair.target_id: pair.readiness.telegram_chat_type
+                for pair in pairs
+                if pair.readiness.telegram_chat_type in {"group", "supergroup", "channel"}
+            }
             # More than one worker may preflight the same account × target
             # pair.  Materialise missing rows with a native upsert, then read
             # the canonical rows back before applying the newest result.
@@ -537,15 +542,18 @@ class PreflightService:
                 (int(state.account_id), int(state.target_id)): state for state in existing_states
             }
             refreshed_titles = 0
-            if telegram_titles:
+            metadata_target_ids = telegram_titles.keys() | telegram_types.keys()
+            if metadata_target_ids:
                 persisted_targets = list(
-                    await session.scalars(select(Target).where(Target.id.in_(telegram_titles)))
+                    await session.scalars(select(Target).where(Target.id.in_(metadata_target_ids)))
                 )
                 for target in persisted_targets:
                     telegram_title = telegram_titles.get(int(target.id))
                     if telegram_title and target.title != telegram_title:
                         target.title = telegram_title
                         refreshed_titles += 1
+                    if telegram_chat_type := telegram_types.get(int(target.id)):
+                        target.chat_type = telegram_chat_type
             for pair in pairs:
                 state = states_by_pair.get((pair.account_id, pair.target_id))
                 if state is None:  # pragma: no cover - defensive against a deleted pair race

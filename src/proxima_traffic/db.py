@@ -109,7 +109,7 @@ class Database:
         but repeatedly invoking it against a healthy production SQLite file
         can hold the startup lock while it re-inspects a large schema.  The
         readiness check already verifies the revision, required tables,
-        columns and seed rows, so it is safe to skip that no-op upgrade.
+        and columns, so it is safe to skip that no-op upgrade.
         """
 
         if await self.ready():
@@ -151,7 +151,6 @@ class Database:
 
         from proxima_traffic.maintenance import (  # noqa: PLC0415
             REQUIRED_COLUMNS,
-            REQUIRED_SEEDED_ROW_COUNTS,
             REQUIRED_TABLES,
             expected_migration_revision,
         )
@@ -167,11 +166,6 @@ class Database:
                 revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
                 if revision != expected_revision:
                     return False
-                for table_name, minimum_row_count in REQUIRED_SEEDED_ROW_COUNTS.items():
-                    row_count = await connection.scalar(text(f"SELECT COUNT(*) FROM {table_name}"))
-                    if int(row_count or 0) < minimum_row_count:
-                        return False
-
                 def missing_required_columns(sync_connection: object) -> bool:
                     inspector = inspect(sync_connection)
                     for table_name, required_columns in REQUIRED_COLUMNS.items():
@@ -189,6 +183,9 @@ class Database:
     @staticmethod
     def _enable_sqlite_foreign_keys(dbapi_connection: object, connection_record: object) -> None:
         del connection_record
+        dbapi_connection.create_function(  # type: ignore[attr-defined]
+            "unicode_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True,
+        )
         cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
         cursor.execute("PRAGMA foreign_keys=ON")
         # A bounded wait avoids blocking the control panel behind a broken

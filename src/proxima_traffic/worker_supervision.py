@@ -56,7 +56,7 @@ class WorkerSupervisor:
         self._states: dict[str, _WorkerHealthState] = {}
 
     def start(self, name: str, runner: WorkerRunner) -> asyncio.Task[None]:
-        if name in self._states:
+        if name in self._states and self._states[name].state != "stopped":
             raise ValueError(f"worker {name!r} is already supervised")
         self._states[name] = _WorkerHealthState(started_at=utc_now())
         return asyncio.create_task(self._run(name, runner), name=f"supervised-{name}")

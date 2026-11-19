@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from proxima_traffic.config import Settings
 from proxima_traffic.gateways import (
@@ -134,6 +135,24 @@ async def test_flood_wait_is_not_shortened_by_queue_cap(tmp_path) -> None:
     assert rescheduled.scheduled_for is not None
     assert ensure_utc(rescheduled.scheduled_for) >= before + timedelta(seconds=89_999)
     await app.state.database.dispose()
+
+
+async def test_sqlite_contention_keeps_campaign_state_for_lease_recovery(app, monkeypatch) -> None:
+    campaign_id = await _create_ready_campaign(app)
+    run = await app.state.run_queue.enqueue(campaign_id, "writer-contention")
+
+    async def busy(*_args: object) -> None:
+        raise OperationalError("UPDATE accounts", {}, RuntimeError("database is locked"))
+
+    monkeypatch.setattr(app.state.campaign_runner, "process_step", busy)
+    with pytest.raises(OperationalError, match="database is locked"):
+        await app.state.queue_worker.process_next()
+
+    stored = await app.state.run_queue.get_run(run.id)
+    assert stored.status == RunStatus.RUNNING
+    assert stored.lease_token is not None
+    assert stored.error_code is None
+    assert app.state.queue_worker.snapshot().failed_steps == 0
 
 
 async def test_heartbeat_extends_current_lease_and_worker_metrics(app) -> None:

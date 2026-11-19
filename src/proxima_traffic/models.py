@@ -1020,6 +1020,11 @@ class DirectMessageTask(Base):
     external_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     send_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    previous_auto_delete_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confirmed_auto_delete_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    setting_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -1085,11 +1090,13 @@ class SubscriberInviteLaunch(Base):
 
     __tablename__ = "subscriber_invite_launches"
     __table_args__ = (
+        Index("uq_subscriber_invite_launch_request_key", "request_key", unique=True),
         Index("ix_subscriber_invite_launches_status", "status", "created_at"),
         Index("ix_subscriber_invite_launches_campaign", "campaign_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    request_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     campaign_id: Mapped[int] = mapped_column(
         ForeignKey("subscriber_invite_campaigns.id", ondelete="RESTRICT")
     )
@@ -1768,8 +1775,15 @@ class StoryTaggingCampaign(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(150), unique=True)
+    request_key: Mapped[str | None] = mapped_column(String(100), unique=True, index=True)
+    request_signature: Mapped[str | None] = mapped_column(String(64))
     subscriber_list_id: Mapped[int] = mapped_column(
         ForeignKey("subscriber_lists.id", ondelete="RESTRICT")
+    )
+    segment: Mapped[SubscriberSegment] = mapped_column(
+        Enum(SubscriberSegment, native_enum=False, length=16),
+        default=SubscriberSegment.ALL,
+        server_default="ALL",
     )
     media_path: Mapped[str] = mapped_column(String(500))
     media_kind: Mapped[str] = mapped_column(String(20), default="photo")
@@ -1780,6 +1794,7 @@ class StoryTaggingCampaign(Base):
     total_target_tags: Mapped[int] = mapped_column(Integer, default=50)
     daily_limit_per_account: Mapped[int] = mapped_column(Integer, default=3)
     cooldown_seconds: Mapped[int] = mapped_column(Integer, default=180)
+    contact_cooldown_days: Mapped[int] = mapped_column(Integer, default=7, server_default="0")
     status: Mapped[StoryCampaignStatus] = mapped_column(
         Enum(StoryCampaignStatus, native_enum=False, length=16),
         default=StoryCampaignStatus.DRAFT,
@@ -1849,6 +1864,9 @@ class StoryTaggingTask(Base):
     error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -1887,8 +1905,15 @@ class StoryViewerCampaign(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(150), unique=True)
+    request_key: Mapped[str | None] = mapped_column(String(100), unique=True, index=True)
+    request_signature: Mapped[str | None] = mapped_column(String(64))
     subscriber_list_id: Mapped[int] = mapped_column(
         ForeignKey("subscriber_lists.id", ondelete="RESTRICT")
+    )
+    segment: Mapped[SubscriberSegment] = mapped_column(
+        Enum(SubscriberSegment, native_enum=False, length=16),
+        default=SubscriberSegment.ALL,
+        server_default="ALL",
     )
     send_reaction: Mapped[bool] = mapped_column(Boolean, default=True)
     reaction_emoji: Mapped[str] = mapped_column(String(50), default="🔥")
@@ -1939,6 +1964,7 @@ class StoryViewerTask(Base):
     __table_args__ = (
         Index("ix_story_viewer_tasks_poll", "status", "scheduled_for"),
         Index("ix_story_viewer_tasks_campaign", "campaign_id", "status"),
+        Index("ix_story_viewer_tasks_subscriber", "subscriber_id", "status", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1969,7 +1995,13 @@ class StoryViewerTask(Base):
     error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=utc_now, onupdate=utc_now
+    )
 
 
 class StoryViewerRecord(Base):
@@ -1997,3 +2029,48 @@ class StoryViewerRecord(Base):
     reacted: Mapped[bool] = mapped_column(Boolean, default=False)
     emoji: Mapped[str | None] = mapped_column(String(20), nullable=True)
     viewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class StoryExecutionReceipt(Base):
+    """Durable mode-scoped evidence and quota, retained when an order is deleted."""
+
+    __tablename__ = "story_execution_receipts"
+    __table_args__ = (
+        Index("ix_story_receipt_daily", "kind", "account_id", "simulated", "created_at"),
+        Index("ix_story_receipt_recipient", "account_id", "subscriber_id", "kind"),
+        Index("ix_story_receipt_recipient_uid", "kind", "telegram_user_id"),
+        Index("ix_story_receipt_campaign", "kind", "campaign_id"),
+        Index("ix_story_receipt_sender_identity", "kind", "sender_telegram_user_id",
+              "simulated", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    receipt_key: Mapped[str] = mapped_column(String(200), unique=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    # Two independent order tables share this log. These IDs intentionally
+    # aren't cascading foreign keys; names and execution mode are snapshots.
+    campaign_id: Mapped[int] = mapped_column(Integer)
+    campaign_name: Mapped[str] = mapped_column(String(150))
+    task_id: Mapped[int] = mapped_column(Integer)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True
+    )
+    sender_telegram_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    subscriber_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subscribers.id", ondelete="SET NULL"), nullable=True
+    )
+    telegram_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    simulated: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    quota_units: Mapped[int] = mapped_column(Integer, default=0)
+    confirmed_units: Mapped[int] = mapped_column(Integer, default=0)
+    story_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    story_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    tagged_subscriber_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    requested_subscriber_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    tagged_telegram_user_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    requested_telegram_user_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    reaction_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    reaction_emoji: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    next_action_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import sqlite3
 import stat
 import struct
@@ -67,6 +68,7 @@ from proxima_traffic.models import (
     utc_now,
 )
 from proxima_traffic.profile_names import ProfileName
+from proxima_traffic.profile_text import normalize_profile_about, validate_profile_about
 from proxima_traffic.proxies import (
     ProxyNetworkRoute,
     ProxyRouteUnavailable,
@@ -374,8 +376,18 @@ class ChatFolderPreview:
         )
 
     @property
+    def importable_channels(self) -> tuple[ChatFolderEntry, ...]:
+        return tuple(
+            entry for entry in self.entries
+            if entry.accessible and entry.can_send_hint and entry.chat_type == "channel"
+        )
+
+    @property
     def skipped_channels(self) -> int:
-        return sum(entry.chat_type == "channel" for entry in self.entries)
+        return sum(
+            entry.chat_type == "channel" and not (entry.accessible and entry.can_send_hint)
+            for entry in self.entries
+        )
 
     @property
     def inaccessible(self) -> int:
@@ -1455,7 +1467,9 @@ class AccountService:
                 )
             )
 
-        me, _ = await self._run_profile_operation(account_id, update)
+        me, _ = await self._run_profile_operation(
+            account_id, update, expected_session_fingerprint=expected_fingerprint,
+        )
         if (getattr(me, "first_name", None) or "") != normalized_first or (
             getattr(me, "last_name", None) or ""
         ) != normalized_last:
@@ -1503,6 +1517,43 @@ class AccountService:
             await session.refresh(account)
             return account
 
+    async def update_profile_username(
+        self, account_id: int, *, username: str, actor: str = "control-bot",
+    ) -> Account:
+        normalized = normalize_profile_username(username)
+        expected = await self._observation_fingerprint(account_id)
+
+        async def update(client: object) -> None:
+            from telethon.errors import UsernameNotModifiedError  # noqa: PLC0415
+            from telethon.tl.functions.account import UpdateUsernameRequest  # noqa: PLC0415
+
+            try:
+                await client(UpdateUsernameRequest(username=normalized))  # type: ignore[operator]
+            except UsernameNotModifiedError:
+                # This is an idempotent request. The fresh profile still has to
+                # confirm the requested value before we report success.
+                pass
+
+        me, _ = await self._run_profile_operation(
+            account_id, update, expected_session_fingerprint=expected,
+        )
+        observed = str(getattr(me, "username", None) or "")
+        confirmed = observed.casefold() == normalized.casefold()
+        account = await self._record_profile(
+            account_id, me,
+            event_type=(
+                "account.username_updated" if confirmed else "account.username_unconfirmed"
+            ),
+            details={"username": observed or None}, actor=actor,
+            expected_session_fingerprint=expected,
+        )
+        if not confirmed:
+            raise AccountProfileError(
+                "Telegram не подтвердил юзернейм. В карточке показан фактический адрес; "
+                "проверьте его перед повторением операции"
+            )
+        return account
+
     async def update_profile_about(
         self,
         account_id: int,
@@ -1521,22 +1572,37 @@ class AccountService:
 
             await client(UpdateProfileRequest(about=normalized_about))  # type: ignore[operator]
             observed_about = await _read_profile_about(client)
-            if observed_about != normalized_about:
-                raise AccountProfileError(
-                    "Telegram не подтвердил описание. Проверьте профиль перед повторением операции"
-                )
+            # A fresh full profile can briefly lag behind the write. Retry only
+            # the read: repeating the mutation can cause needless FloodWaits.
+            for delay in (0.25, 0.75):
+                if normalize_profile_about(observed_about) == normalized_about:
+                    break
+                await asyncio.sleep(delay)
+                observed_about = await _read_profile_about(client)
             return observed_about
 
-        me, observed_about = await self._run_profile_operation(account_id, update)
-        return await self._record_profile(
+        me, observed_about = await self._run_profile_operation(
+            account_id, update, expected_session_fingerprint=expected_fingerprint,
+        )
+        confirmed = normalize_profile_about(str(observed_about)) == normalized_about
+        account = await self._record_profile(
             account_id,
             me,
-            event_type="account.profile_about_updated",
-            details={"has_about": bool(normalized_about), "length": len(normalized_about)},
+            event_type=(
+                "account.profile_about_updated"
+                if confirmed else "account.profile_about_unconfirmed"
+            ),
+            details={"has_about": bool(observed_about), "length": len(str(observed_about))},
             actor=actor,
             about_override=str(observed_about),
             expected_session_fingerprint=expected_fingerprint,
         )
+        if not confirmed:
+            raise AccountProfileError(
+                "Telegram не подтвердил описание. В карточке показан фактический текст; "
+                "проверьте его перед новым сохранением"
+            )
+        return account
 
     async def bulk_update_profile_about(
         self,
@@ -1667,7 +1733,9 @@ class AccountService:
             )
             return await client(UploadProfilePhotoRequest(file=uploaded))  # type: ignore[operator]
 
-        me, response = await self._run_profile_operation(account_id, update)
+        me, response = await self._run_profile_operation(
+            account_id, update, expected_session_fingerprint=expected_fingerprint,
+        )
         photo_id = getattr(getattr(response, "photo", None), "id", None)
         current_photo_id = getattr(getattr(me, "photo", None), "photo_id", None)
         if not photo_id or current_photo_id != photo_id:
@@ -1777,7 +1845,9 @@ class AccountService:
                 len({int(photo.id) for photo in photos}) - len(confirmed_ids),
             )
 
-        me, outcome = await self._run_profile_operation(account_id, delete)
+        me, outcome = await self._run_profile_operation(
+            account_id, delete, expected_session_fingerprint=expected_fingerprint,
+        )
         deleted, remaining, unconfirmed = outcome
         account = await self._record_profile(
             account_id,
@@ -2134,9 +2204,13 @@ class AccountService:
         self,
         account_id: int,
         operation: Callable[[object], Awaitable[object]],
+        *,
+        expected_session_fingerprint: str | None = None,
     ) -> tuple[object, object]:
         try:
-            return await self._run_account_operation(account_id, operation)
+            return await self._run_account_operation(
+                account_id, operation, expected_session_fingerprint=expected_session_fingerprint,
+            )
         except (AccountOperationError, AccountSessionChangedError) as exc:
             raise AccountProfileError(str(exc)) from exc
 
@@ -2209,8 +2283,16 @@ class AccountService:
         self,
         account_id: int,
         operation: Callable[[object], Awaitable[object]],
+        *,
+        expected_session_fingerprint: str | None = None,
     ) -> tuple[object, object]:
-        expected = await self._observation_fingerprint(account_id)
+        # Profile preparation already observed a session. Carry that identity
+        # through the account lock instead of silently accepting its replacement.
+        expected = (
+            expected_session_fingerprint
+            if expected_session_fingerprint is not None
+            else await self._observation_fingerprint(account_id)
+        )
 
         async def guarded_operation(client: object) -> object:
             account = await self.get_account(account_id)
@@ -3181,11 +3263,27 @@ def _validate_telegram_name(value: str, *, required: bool) -> str:
     return normalized
 
 
-def _validate_telegram_about(value: str) -> str:
+def normalize_profile_username(value: str) -> str:
     normalized = value.strip()
-    if len(normalized) > 70:
-        raise AccountProfileError("описание Telegram не должно быть длиннее 70 символов")
+    if normalized.startswith("@"):
+        normalized = normalized[1:]
+    if not normalized:
+        if value.strip():
+            raise AccountProfileError("После @ нужно указать юзернейм")
+        return ""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]", normalized):
+        raise AccountProfileError(
+            "Юзернейм: 5–32 символа, латинские буквы, цифры и подчёркивания. "
+            "Первый символ — буква, последний — буква или цифра"
+        )
     return normalized
+
+
+def _validate_telegram_about(value: str) -> str:
+    try:
+        return validate_profile_about(value)
+    except ValueError as exc:
+        raise AccountProfileError(str(exc)) from exc
 
 
 def _validate_profile_photo_name(value: str) -> str:
@@ -3215,6 +3313,12 @@ def _safe_account_operation_error(error: BaseException) -> str:
         seconds = int(getattr(error, "seconds", 0) or 0)
         return f"Telegram просит подождать {seconds} секунд перед изменением профиля"
     messages = {
+        "UsernameInvalidError": "Telegram отклонил юзернейм: проверьте формат адреса",
+        "UsernameOccupiedError": "Этот юзернейм уже занят. Выберите другой",
+        "UsernamePurchaseAvailableError": (
+            "Этот юзернейм доступен только для покупки через Fragment"
+        ),
+        "UsernameNotModifiedError": "Этот юзернейм уже установлен",
         "FirstNameInvalidError": "Telegram отклонил это имя",
         "PhotoExtInvalidError": "Telegram принимает для аватара только изображение",
         "PhotoInvalidDimensionsError": "неподходящие размеры изображения",

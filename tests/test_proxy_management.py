@@ -670,7 +670,7 @@ async def test_account_profile_name_and_avatar_operations_are_persisted(
             me.photo = None
             return []
 
-    async def fake_profile_operation(profile_account_id: int, operation):
+    async def fake_profile_operation(profile_account_id: int, operation, **kwargs):
         assert profile_account_id == account_id
         result = await operation(FakeClient())
         return me, result

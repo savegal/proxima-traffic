@@ -1001,7 +1001,7 @@ async def test_channel_comment_reaction_uses_the_linked_discussion_peer(
                     results=[
                         SimpleNamespace(
                             reaction=SimpleNamespace(emoticon="🔥"),
-                            chosen_order=0,
+                            chosen_order=0 if self.requests else None,
                             count=1,
                         )
                     ]
@@ -1076,7 +1076,7 @@ async def test_reaction_uses_the_auto_join_route_when_enabled(tmp_path, monkeypa
                     results=[
                         SimpleNamespace(
                             reaction=SimpleNamespace(emoticon="🔥"),
-                            chosen_order=0,
+                            chosen_order=0 if self.requests else None,
                             count=1,
                         )
                     ]

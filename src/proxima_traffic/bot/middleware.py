@@ -11,8 +11,10 @@ from typing import Any
 
 from aiogram import BaseMiddleware
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import CallbackQuery, Message, TelegramObject, Update
@@ -23,6 +25,7 @@ from proxima_traffic.db import begin_sql_timing, end_sql_timing
 from proxima_traffic.maintenance import cleanup_draft_media, media_paths_from_data
 
 logger = logging.getLogger(__name__)
+CALLBACK_ACK_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(slots=True)
@@ -35,10 +38,14 @@ class CallbackTiming:
     telegram_ack_seconds: float = 0.0
     telegram_edit_seconds: float = 0.0
     acknowledged: bool = False
+    pending_acknowledgements: int = 0
+    background_ack: asyncio.Task[bool] | None = None
+    superseded: bool = False
 
 
 _callback_timing: ContextVar[CallbackTiming | None] = ContextVar("callback_timing", default=None)
 _latest_callback_ids: OrderedDict[tuple[int, int], str] = OrderedDict()
+_navigation_tasks: dict[tuple[int, int], tuple[asyncio.Task[Any], CallbackTiming]] = {}
 _MAX_TRACKED_MESSAGES = 1024
 
 
@@ -96,20 +103,34 @@ async def acknowledge_callback(
     text: str | None = None,
     *,
     show_alert: bool | None = None,
+    wait: bool = True,
 ) -> bool:
     """Keep acknowledgements quick, deduplicated and safe after a restart."""
 
     timing = _callback_timing.get()
-    if timing is not None and timing.acknowledged and text is None and not show_alert:
-        return True
+    if timing is not None and text is None and not show_alert:
+        if timing.acknowledged or timing.pending_acknowledgements:
+            return timing.acknowledged
+        if not wait:
+            if timing.background_ack is None:
+                timing.background_ack = asyncio.create_task(acknowledge_callback(callback))
+            return timing.acknowledged
     kwargs: dict[str, Any] = {}
     if text is not None:
         kwargs["text"] = text[:190]
     if show_alert is not None:
         kwargs["show_alert"] = show_alert
     started_at = mark_callback_ack_started()
+    if timing is not None:
+        timing.pending_acknowledgements += 1
     try:
-        await callback.answer(**kwargs)
+        # The spinner acknowledgement must not prevent the actual action or
+        # hold the operator's FSM lock through the HTTP client's 60s timeout.
+        async with asyncio.timeout(CALLBACK_ACK_TIMEOUT_SECONDS):
+            await callback.answer(**kwargs)
+    except (TimeoutError, TelegramNetworkError):
+        logger.warning("Callback acknowledgement unavailable; continuing the action")
+        return False
     except TelegramBadRequest as exc:
         message = str(exc).lower()
         if "query is too old" in message or "query id is invalid" in message:
@@ -120,6 +141,8 @@ async def acknowledge_callback(
             timing.acknowledged = True
         return True
     finally:
+        if timing is not None:
+            timing.pending_acknowledgements -= 1
         record_callback_telegram_api(started_at, operation="answer")
 
 
@@ -153,6 +176,9 @@ class CallbackTimingMiddleware(BaseMiddleware):
         )
         if callback is None:
             return await handler(event, data)
+        # Page counters have no action and must not supersede an in-flight screen.
+        if callback.data == "noop":
+            return await acknowledge_callback(callback)
         timing = CallbackTiming(str(callback.data or ""), time.perf_counter())
         timing_token = _callback_timing.set(timing)
         sql_token = begin_sql_timing()
@@ -168,6 +194,15 @@ class CallbackTimingMiddleware(BaseMiddleware):
             else None
         )
         key = _callback_message_key(callback)
+        navigation_task = asyncio.current_task() if authorized and (
+            callback.data or ""
+        ).startswith("menu:") else None
+        if key is not None and navigation_task is not None:
+            previous = _navigation_tasks.get(key)
+            if previous is not None and previous[0] is not navigation_task:
+                previous[1].superseded = True
+                previous[0].cancel()
+            _navigation_tasks[key] = navigation_task, timing
         if key is not None:
             _latest_callback_ids[key] = callback.id
             _latest_callback_ids.move_to_end(key)
@@ -175,11 +210,23 @@ class CallbackTimingMiddleware(BaseMiddleware):
                 _latest_callback_ids.popitem(last=False)
         try:
             return await handler(event, data)
+        except asyncio.CancelledError:
+            if not timing.superseded:
+                raise
+            return None
         finally:
+            if key is not None and navigation_task is not None:
+                if _navigation_tasks.get(key) == (navigation_task, timing):
+                    del _navigation_tasks[key]
             if ack_task is not None:
                 ack_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await ack_task
+            if timing.background_ack is not None:
+                try:
+                    await timing.background_ack
+                except Exception:
+                    logger.debug("Could not acknowledge completed callback", exc_info=True)
             sql = end_sql_timing(sql_token)
             finished_at = time.perf_counter()
             logger.info(
@@ -319,6 +366,33 @@ class CleanFsmInputMiddleware(BaseMiddleware):
             return result
         finally:
             input_panel_origin.reset(token)
+
+
+class DraftPanelGuardMiddleware(BaseMiddleware):
+    """A button on an abandoned wizard must not edit a newer draft."""
+
+    async def __call__(self, handler, event: CallbackQuery, data: dict[str, Any]) -> Any:
+        state = data.get("state")
+        selected_handler = data.get("handler")
+        filters = getattr(selected_handler, "filters", None) or ()
+        draft_action = event.data in {
+            "fsm:cancel", "order:cancel", "order:back", "story:cancel", "story_view:cancel",
+        } or any(
+            isinstance(item.callback, (State, StateFilter)) for item in filters
+        )
+        if draft_action and isinstance(state, FSMContext) and data.get("raw_state") is not None:
+            draft = await state.get_data()
+            origin_chat = draft.get("origin_chat_id")
+            origin_message = draft.get("origin_message_id")
+            if origin_chat is not None and origin_message is not None:
+                if _callback_message_key(event) != (int(origin_chat), int(origin_message)):
+                    await acknowledge_callback(
+                        event,
+                        "Эта кнопка относится к старому черновику. Продолжите в последней панели.",
+                        show_alert=True,
+                    )
+                    return None
+        return await handler(event, data)
 
 
 class PanelContextMiddleware(BaseMiddleware):

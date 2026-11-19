@@ -13,6 +13,7 @@ from proxima_traffic.bot.keyboards import (
     account_membership_menu,
     account_name_catalog_menu,
     account_profile_scope_menu,
+    account_tools_menu,
     accounts_menu,
 )
 from proxima_traffic.bot.renderers import (
@@ -93,7 +94,9 @@ def test_account_menu_visually_separates_navigation_checks_profile_and_import() 
 
     assert not any(button.callback_data == "noop" for row in menu.inline_keyboard for button in row)
     assert ["Все", "Группы"] in rows
-    assert ["⇄ Имена", "Описания"] in rows
+    assert ["Массовые действия"] in rows
+    tool_rows = [[button.text for button in row] for row in account_tools_menu(0).inline_keyboard]
+    assert ["⇄ Имена", "Описания"] in tool_rows
     assert ["↓ Импорт", "＋ Без сессии"] in rows
 
 
@@ -328,7 +331,8 @@ def test_bulk_avatar_ui_uses_scope_then_an_exact_confirmation() -> None:
     confirmation_callbacks = _callbacks(confirmation)
     result_callbacks = _callbacks(account_bulk_avatar_result_menu())
 
-    assert "account:avatars:bulk" in accounts_callbacks
+    assert "account:tools:0" in accounts_callbacks
+    assert "account:avatars:bulk" in _callbacks(account_tools_menu(0))
     assert "account:profile:scope:avatar:all" in scope_callbacks
     assert "account:profile:scope:avatar:group:8" in scope_callbacks
     assert "account:avatars:bulk:cancel" in upload_callbacks

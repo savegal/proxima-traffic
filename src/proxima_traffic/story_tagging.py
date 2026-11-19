@@ -1,7 +1,6 @@
 """Story tagging service and background execution worker.
 
-Publishes public Telegram stories with mentions of users from subscriber bases,
-triggering native Telegram push notifications to view the story.
+Publishes public Telegram stories and verifies their caption and mention entities.
 """
 
 from __future__ import annotations
@@ -20,6 +19,8 @@ from proxima_traffic.config import Settings
 from proxima_traffic.content import resolve_media_path
 from proxima_traffic.gateways import MessageGateway
 from proxima_traffic.models import (
+    Account,
+    AuditEvent,
     StoryCampaignStatus,
     StoryTaggingAccount,
     StoryTaggingCampaign,
@@ -30,13 +31,26 @@ from proxima_traffic.models import (
     SubscriberList,
     SubscriberListMember,
     SubscriberListStatus,
+    SubscriberSegment,
+    ensure_utc,
     utc_now,
 )
-from proxima_traffic.story_content import pack_story_mentions, story_video_attributes, utf16_length
+from proxima_traffic.story_content import (
+    pack_story_mentions,
+    prepare_story_photo,
+    story_video_attributes,
+    utf16_length,
+)
+from proxima_traffic.story_reports import list_story_results, story_receipt_totals
 from proxima_traffic.story_runtime import (
     StoryWorker,
+    existing_story_request,
+    insert_story_tasks,
     lock_story_queue,
+    recent_story_mentions,
     story_accounts,
+    story_request_signature,
+    story_sender_unavailable,
     validate_story_name,
 )
 
@@ -53,6 +67,12 @@ class StoryTaggingDashboard:
     total_tagged_users: int
     simulated: bool = False
     skipped_tasks: int = 0
+    live_stories: int = 0
+    simulated_stories: int = 0
+    unknown_stories: int = 0
+    live_tags: int = 0
+    simulated_tags: int = 0
+    unknown_tags: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +101,8 @@ class StoryTaggingCampaignView:
     last_error: str | None = None
     next_run_at: datetime | None = None
     skipped_tasks: int = 0
+    contact_cooldown_days: int = 0
+    segment: SubscriberSegment = SubscriberSegment.ALL
 
 
 class StoryTaggingService:
@@ -96,14 +118,18 @@ class StoryTaggingService:
         self._gateway = gateway
         self._settings = settings
         self._worker: StoryTaggingWorker | None = None
+        self._supervisor = None
 
-    def start(self) -> None:
+    def start(self, *, supervisor=None) -> None:
         """Start the background worker."""
+        if supervisor is not None:
+            self._supervisor = supervisor
         if self._worker is None or self._worker.is_stopped():
             self._worker = StoryTaggingWorker(
                 session_factory=self._session_factory,
                 gateway=self._gateway,
                 settings=self._settings,
+                supervisor=self._supervisor,
             )
             self._worker.start()
 
@@ -123,7 +149,7 @@ class StoryTaggingService:
                 StoryTaggingTask.campaign_id == campaign_id,
                 StoryTaggingTask.error.is_not(None),
             )
-            .order_by(StoryTaggingTask.id.desc())
+            .order_by(StoryTaggingTask.updated_at.desc(), StoryTaggingTask.id.desc())
             .limit(1)
         )
 
@@ -142,6 +168,7 @@ class StoryTaggingService:
     async def get_dashboard(self) -> StoryTaggingDashboard:
         """Calculate high-level dashboard metrics for story tagging."""
         async with self._session_factory() as session:
+            totals = await story_receipt_totals(session, "tagging")
             campaign_count = (
                 await session.scalar(select(func.count(StoryTaggingCampaign.id)))
             ) or 0
@@ -191,6 +218,12 @@ class StoryTaggingService:
                     )
                     or 0
                 ),
+                live_stories=totals.get(False, (0, 0, 0))[0],
+                simulated_stories=totals.get(True, (0, 0, 0))[0],
+                unknown_stories=totals.get(None, (0, 0, 0))[0],
+                live_tags=totals.get(False, (0, 0, 0))[2],
+                simulated_tags=totals.get(True, (0, 0, 0))[2],
+                unknown_tags=totals.get(None, (0, 0, 0))[2],
             )
 
     async def list_campaigns(
@@ -278,6 +311,8 @@ class StoryTaggingService:
                         failed_tasks=int(stats.failed or 0),
                         tagged_count=int(tagged_count),
                         last_story_url=last_url,
+                        contact_cooldown_days=campaign.contact_cooldown_days,
+                        segment=campaign.segment,
                     )
                 )
 
@@ -364,7 +399,57 @@ class StoryTaggingService:
                 failed_tasks=int(stats.failed or 0),
                 tagged_count=int(tagged_count),
                 last_story_url=last_url,
+                contact_cooldown_days=campaign.contact_cooldown_days,
+                segment=campaign.segment,
             )
+
+    async def list_available_accounts(self):
+        async with self._session_factory() as session:
+            try:
+                return await story_accounts(session, None, self._settings)
+            except ValueError:
+                return []
+
+    async def list_results(self, campaign_id, page=0):
+        return await list_story_results(self._session_factory, "tagging", campaign_id, page)
+
+    async def list_accounts_for_campaign(self, campaign_id):
+        async with self._session_factory() as session:
+            rows = await session.execute(
+                select(StoryTaggingAccount, Account)
+                .join(Account, Account.id == StoryTaggingAccount.account_id)
+                .where(StoryTaggingAccount.campaign_id == campaign_id).order_by(Account.id)
+            )
+            return [{
+                "id": account.id, "label": account.label, "enabled": link.enabled,
+                "reason": story_sender_unavailable(account, self._settings),
+                "premium": account.is_premium,
+                "stories_today": link.stories_today if (
+                    link.last_story_at and ensure_utc(link.last_story_at).date() == utc_now().date()
+                ) else 0,
+            } for link, account in rows]
+
+    async def toggle_campaign_account(self, campaign_id, account_id):
+        async with self._session_factory() as session:
+            await lock_story_queue(session)
+            link = await session.scalar(select(StoryTaggingAccount).where(
+                StoryTaggingAccount.campaign_id == campaign_id,
+                StoryTaggingAccount.account_id == account_id,
+            ))
+            if link is None:
+                raise ValueError("Аккаунт не входит в выбранный состав заказа")
+            if not link.enabled:
+                account = await session.get(Account, account_id)
+                if account is None or story_sender_unavailable(account, self._settings):
+                    raise ValueError("Сначала восстановите доступность выбранного аккаунта")
+            link.enabled = not link.enabled
+            if link.enabled:
+                await session.execute(update(StoryTaggingTask).where(
+                    StoryTaggingTask.campaign_id == campaign_id,
+                    StoryTaggingTask.status == StoryTaskStatus.QUEUED,
+                ).values(scheduled_for=utc_now()))
+            await session.commit()
+            return link.enabled
 
     async def create_campaign(
         self,
@@ -382,6 +467,9 @@ class StoryTaggingService:
         cooldown_seconds: int = 180,
         account_ids: list[int] | None = None,
         auto_start: bool = True,
+        request_key: str | None = None,
+        contact_cooldown_days: int = 7,
+        segment: SubscriberSegment = SubscriberSegment.ALL,
     ) -> StoryTaggingCampaignView:
         """Create a new story tagging campaign and pre-generate tasks from subscriber list."""
         if not (1 <= tags_per_story <= 50):
@@ -392,6 +480,18 @@ class StoryTaggingService:
         if auto_start and not self._settings.worker_enabled:
             raise ValueError("Фоновые отправки выключены. Включите worker перед запуском кампании.")
         name = validate_story_name(name)
+        segment = SubscriberSegment(segment)
+        if not 0 <= contact_cooldown_days <= 3650:
+            raise ValueError("Защита повторных отметок должна быть от 0 до 3650 дней")
+        signature = story_request_signature({
+            "name": name, "list": subscriber_list_id, "media": media_path,
+            "kind": media_kind, "caption": caption, "tags": tags_per_story,
+            "target": total_target_tags, "daily": daily_limit_per_account,
+            "delay": cooldown_seconds, "accounts": sorted(set(account_ids))
+            if account_ids is not None else None, "simulated": self._settings.dry_run,
+            "contact_cooldown_days": contact_cooldown_days,
+            "segment": segment.value,
+        })
         if not 1 <= daily_limit_per_account <= 1000 or not 0 <= cooldown_seconds <= 86400:
             raise ValueError("Лимит должен быть 1–1000, пауза — 0–86400 секунд")
         if media_kind not in {"photo", "video"}:
@@ -402,8 +502,18 @@ class StoryTaggingService:
                 raise ValueError("Медиа истории должно быть не больше 30 МБ и не пустым")
             if media_kind == "video":
                 await asyncio.to_thread(story_video_attributes, str(path))
+            else:
+                await asyncio.to_thread(lambda: prepare_story_photo(path.read_bytes()))
         async with self._session_factory() as session:
             await lock_story_queue(session)
+            existing = await existing_story_request(
+                session, StoryTaggingCampaign, request_key, signature
+            )
+            if existing is not None:
+                await session.rollback()
+                if auto_start:
+                    self.start()
+                return await self.get_campaign(existing)
             # Check duplicate name
             existing = await session.scalar(
                 select(StoryTaggingCampaign.id).where(StoryTaggingCampaign.name == name)
@@ -421,7 +531,10 @@ class StoryTaggingService:
             # Create campaign
             campaign = StoryTaggingCampaign(
                 name=name,
+                request_key=request_key,
+                request_signature=signature if request_key else None,
                 subscriber_list_id=subscriber_list_id,
+                segment=segment,
                 media_path=media_path,
                 media_kind=media_kind,
                 media_name=media_name,
@@ -431,6 +544,7 @@ class StoryTaggingService:
                 total_target_tags=total_target_tags,
                 daily_limit_per_account=daily_limit_per_account,
                 cooldown_seconds=cooldown_seconds,
+                contact_cooldown_days=contact_cooldown_days,
                 status=StoryCampaignStatus.ACTIVE,
                 enabled=True,
                 simulated=self._settings.dry_run,
@@ -438,7 +552,7 @@ class StoryTaggingService:
             session.add(campaign)
             await session.flush()
 
-            accounts = await story_accounts(session, account_ids)
+            accounts = await story_accounts(session, account_ids, self._settings)
 
             for acc in accounts:
                 session.add(
@@ -451,21 +565,29 @@ class StoryTaggingService:
                 )
 
             # Query untagged subscribers with usernames from the selected list
-            # Filter out blacklisted users
+            # Filter out blacklisted users and honour the selected audience segment
+            filters = [
+                SubscriberListMember.subscriber_list_id == subscriber_list_id,
+                Subscriber.username.is_not(None),
+                Subscriber.username != "",
+                Subscriber.do_not_contact.is_(False),
+                ~subscriber_blacklisted_condition(),
+                ~Subscriber.id.in_(recent_story_mentions(
+                    self._settings.dry_run, contact_cooldown_days
+                )),
+            ]
+            if segment == SubscriberSegment.PREMIUM:
+                filters.append(Subscriber.is_premium.is_(True))
+            elif segment == SubscriberSegment.NON_PREMIUM:
+                filters.append(Subscriber.is_premium.is_(False))
             sub_query = (
                 select(Subscriber.id, Subscriber.username)
                 .join(
                     SubscriberListMember,
                     SubscriberListMember.subscriber_id == Subscriber.id,
                 )
-                .where(
-                    SubscriberListMember.subscriber_list_id == subscriber_list_id,
-                    Subscriber.username.is_not(None),
-                    Subscriber.username != "",
-                    Subscriber.do_not_contact.is_(False),
-                    ~subscriber_blacklisted_condition(),
-                )
-                .order_by(Subscriber.id)
+                .where(*filters)
+                .order_by(SubscriberListMember.subscriber_id.asc())
                 .limit(total_target_tags)
             )
             subscribers_to_tag = (await session.execute(sub_query)).all()
@@ -484,17 +606,24 @@ class StoryTaggingService:
                 )
             chunks = pack_story_mentions(subscribers_to_tag, caption, tags_per_story, caption_limit)
             now = utc_now()
-            for i, chunk in enumerate(chunks):
-                session.add(
-                    StoryTaggingTask(
-                        campaign_id=campaign.id,
-                        tagged_subscriber_ids_json=json.dumps([row[0] for row in chunk]),
-                        tagged_usernames_json=json.dumps([row[1] for row in chunk]),
-                        status=StoryTaskStatus.QUEUED,
-                        scheduled_for=now + timedelta(seconds=i * cooldown_seconds),
-                    )
-                )
+            await insert_story_tasks(session, StoryTaggingTask, (
+                {"campaign_id": campaign.id,
+                 "tagged_subscriber_ids_json": json.dumps([row[0] for row in chunk]),
+                 "tagged_usernames_json": json.dumps([row[1] for row in chunk]),
+                 "status": StoryTaskStatus.QUEUED,
+                 "scheduled_for": now + timedelta(seconds=i * cooldown_seconds)}
+                for i, chunk in enumerate(chunks)
+            ))
             campaign.total_target_tags = sum(len(chunk) for chunk in chunks)
+            session.add(AuditEvent(
+                actor="control-bot", event_type="story_tagging_created",
+                entity_type="story_tagging_campaign", entity_id=str(campaign.id),
+                details_json=json.dumps({
+                    "account_ids": [account.id for account in accounts],
+                    "target": campaign.total_target_tags, "tasks": len(chunks),
+                    "simulated": campaign.simulated,
+                }),
+            ))
 
             await session.commit()
 
@@ -579,5 +708,5 @@ class StoryTaggingService:
 class StoryTaggingWorker(StoryWorker):
     """Durable story publication queue."""
 
-    def __init__(self, session_factory, gateway, settings):
-        super().__init__(session_factory, gateway, settings)
+    def __init__(self, session_factory, gateway, settings, *, supervisor=None):
+        super().__init__(session_factory, gateway, settings, supervisor=supervisor)

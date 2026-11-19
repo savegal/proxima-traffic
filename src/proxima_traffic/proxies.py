@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,6 +33,7 @@ from proxima_traffic.models import (
     ensure_utc,
     utc_now,
 )
+from proxima_traffic.mtproto_secret import decode_mtproxy_secret
 from proxima_traffic.services import ConflictError, NotFoundError, add_audit_event
 
 SUPPORTED_SCHEMES = {item.value for item in ProxyProtocol}
@@ -83,7 +84,7 @@ class ParsedProxy:
     host: str
     port: int
     username: str | None
-    password: str | None
+    password: str | None = dataclass_field(repr=False)
 
     @property
     def fingerprint(self) -> str:
@@ -263,7 +264,8 @@ def proxy_import_values(content: str, *, linked_urls: Sequence[str] = ()) -> lis
     """Extract pasted MTProxy links while retaining ordinary one-per-line imports."""
 
     pattern = re.compile(
-        r"(?:https?://(?:t\.me|telegram\.me)/proxy\?|tg://proxy\?|mtproto://)[^\s<>\[\]()]+",
+        r"(?:https?://(?:t\.me|telegram\.me|www\.t\.me)/proxy\?|tg://proxy\?|mtproto://)"
+        r"[^\s<>()]+",
         re.IGNORECASE,
     )
     values: list[str] = []
@@ -277,7 +279,10 @@ def proxy_import_values(content: str, *, linked_urls: Sequence[str] = ()) -> lis
         stripped = re.sub(r"\[[^\]]*\]\(([^)]+)\)", r"\1", stripped)
         links = pattern.findall(stripped)
         if links:
-            values.extend(unescape(link).replace("\\&", "&").strip("`\"'") for link in links)
+            values.extend(
+                unescape(link).replace("\\&", "&").strip("`\"'").rstrip("].,;!")
+                for link in links
+            )
         else:
             values.append(stripped)
     # A Telegram text_link entity can contain the whole proxy URL while the
@@ -311,7 +316,7 @@ def parse_proxy(value: str) -> ParsedProxy:
             raise ProxyInputError(
                 "используйте scheme://user:pass@host:port или host:port:user:pass"
             )
-    parsed = urlsplit(raw)
+    parsed = _split_proxy_url(raw)
     scheme = parsed.scheme.lower()
     if scheme not in SUPPORTED_SCHEMES:
         raise ProxyInputError(f"неподдерживаемый протокол: {scheme or 'не указан'}")
@@ -332,10 +337,10 @@ def parse_proxy(value: str) -> ParsedProxy:
             raise ProxyInputError("для MTProto нужен только параметр secret")
         return ParsedProxy(
             protocol=ProxyProtocol.MTPROTO,
-            host=parsed.hostname,
+            host=_normalize_proxy_host(parsed.hostname),
             port=port,
             username=None,
-            password=_validate_mtproto_secret(secret_values[0]),
+            password=_validate_mtproto_secret(secret_values[0].replace(" ", "+")),
         )
     if parsed.query:
         raise ProxyInputError("адрес прокси не должен содержать path, query или fragment")
@@ -357,15 +362,19 @@ def parse_proxy(value: str) -> ParsedProxy:
 def _parse_telegram_mtproto_link(raw: str) -> ParsedProxy | None:
     """Accept native Telegram MTProxy links without treating them as web proxies."""
 
-    parsed = urlsplit(raw)
+    parsed = _split_proxy_url(raw)
     is_tg_link = parsed.scheme.lower() == "tg" and parsed.netloc.lower() == "proxy"
     is_short_link = (
         parsed.scheme.lower() in {"http", "https"}
-        and (parsed.hostname or "").lower() in {"t.me", "telegram.me"}
+        and (parsed.hostname or "").lower() in {"t.me", "telegram.me", "www.t.me"}
         and parsed.path.rstrip("/").lower() == "/proxy"
     )
     if not is_tg_link and not is_short_link:
         return None
+    if parsed.username is not None or parsed.password is not None:
+        raise ProxyInputError("ссылка MTProto не должна содержать логин или пароль")
+    if is_tg_link and parsed.path not in {"", "/"}:
+        raise ProxyInputError("ссылка MTProto не должна содержать путь после proxy")
     if parsed.fragment:
         raise ProxyInputError("ссылка MTProto не должна содержать fragment")
     values = parse_qs(parsed.query, keep_blank_values=True)
@@ -374,9 +383,7 @@ def _parse_telegram_mtproto_link(raw: str) -> ParsedProxy | None:
     secrets = values.pop("secret", [])
     if values or len(servers) != 1 or len(ports) != 1 or len(secrets) != 1:
         raise ProxyInputError("ссылка MTProto должна содержать server, port и secret")
-    host = servers[0].strip().rstrip(".")
-    if not host:
-        raise ProxyInputError("в ссылке MTProto не указан server")
+    host = _normalize_proxy_host(servers[0])
     try:
         port = int(ports[0])
     except ValueError as exc:
@@ -388,63 +395,59 @@ def _parse_telegram_mtproto_link(raw: str) -> ParsedProxy | None:
         host=host,
         port=port,
         username=None,
-        password=_validate_mtproto_secret(secrets[0]),
+        password=_validate_mtproto_secret(secrets[0].replace(" ", "+")),
     )
+
+
+def _split_proxy_url(value: str):
+    try:
+        return urlsplit(value)
+    except ValueError as exc:
+        raise ProxyInputError("некорректный адрес прокси") from exc
+
+
+def _normalize_proxy_host(value: str) -> str:
+    host = value.strip().removesuffix(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or "%" in host:
+        raise ProxyInputError("укажите корректный server: IP или домен без пути и порта")
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ProxyInputError("некорректный домен прокси") from exc
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")
+    ):
+        raise ProxyInputError("укажите корректный server: IP или домен без пути и порта")
+    return host
 
 
 def _validate_mtproto_secret(value: str) -> str:
-    secret = value.strip()
-    if not 16 <= len(secret) <= 512:
-        raise ProxyInputError("secret MTProto должен содержать от 16 до 512 символов")
-    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_+/=")
-    if any(character not in allowed for character in secret):
-        raise ProxyInputError("secret MTProto содержит недопустимые символы")
-
-    # If already a valid hex string (with or without ee/dd prefix):
-    prefix = secret.lower()[:2]
-    hex_body = secret[2:] if prefix in {"ee", "dd"} else secret
     try:
-        bytes.fromhex(hex_body)
-        return secret
-    except ValueError:
-        pass
-
-    # Support base64 and URL-safe base64 secrets (common in Telegram share links)
-    import base64
-    for candidate_body, keep_prefix in [
-        (secret[2:], prefix if prefix in {"ee", "dd"} else ""),
-        (secret, ""),
-    ]:
-        for pad in ["", "=", "==", "==="]:
-            try:
-                decoded = base64.urlsafe_b64decode(candidate_body + pad)
-                if len(decoded) >= 16:
-                    return keep_prefix + decoded.hex()
-            except Exception:
-                pass
-    return secret
+        return decode_mtproxy_secret(value).encoded
+    except ValueError as exc:
+        raise ProxyInputError(str(exc)) from exc
 
 
 def mtproto_connection_type(secret: str) -> object:
-    """Choose Telethon's MTProxy transport from the secret prefix.
-
-    ``dd`` routes use randomized intermediate, ``ee`` routes use intermediate;
-    legacy/base64 secrets use abridged.  The secret remains in memory only and
-    is never included in diagnostics.
-    """
-
-    from telethon.network.connection.tcpmtproxy import (  # noqa: PLC0415
-        ConnectionTcpMTProxyAbridged,
-        ConnectionTcpMTProxyIntermediate,
-        ConnectionTcpMTProxyRandomizedIntermediate,
+    """Choose the actual secret mode, including the ee/Fake TLS handshake."""
+    from proxima_traffic.mtproto_transport import (  # noqa: PLC0415
+        ExactMTProxyAbridged,
+        ExactMTProxyRandomized,
+        MTProxyFakeTLS,
     )
 
-    prefix = secret.lower()[:2]
-    if prefix == "dd":
-        return ConnectionTcpMTProxyRandomizedIntermediate
-    if prefix == "ee":
-        return ConnectionTcpMTProxyIntermediate
-    return ConnectionTcpMTProxyAbridged
+    parsed = decode_mtproxy_secret(secret)
+    if parsed.mode == "ee":
+        return MTProxyFakeTLS
+    if parsed.mode == "dd":
+        return ExactMTProxyRandomized
+    return ExactMTProxyAbridged
 
 
 def _mtproto_probe_logger() -> logging.Logger:
@@ -491,6 +494,7 @@ class ProxyService:
         self._route_probe_cache: dict[int, tuple[float, ProxyCheckResult]] = {}
         self._route_probe_tasks: dict[int, asyncio.Task[ProxyCheckResult]] = {}
         self._route_probe_lock = asyncio.Lock()
+        self._health_probe_semaphore = asyncio.Semaphore(10)
         # A provider rotation is a stateful external operation.  Do not let a
         # double tap rotate the same mobile endpoint twice in one process.
         self._rotation_locks: dict[int, asyncio.Lock] = {}
@@ -945,8 +949,8 @@ class ProxyService:
                 return replacement
 
             raise ProxyRouteUnavailable(
-                "назначенный прокси не работает; проверены все включённые прокси, "
-                "но рабочего не найдено. Добавьте рабочий HTTP(S)/SOCKS5-прокси."
+                "назначенный прокси не работает; за время проверки рабочего резерва "
+                "не найдено. Добавьте рабочий HTTP(S), SOCKS5 или MTProto-прокси."
             )
 
     async def auto_assign_healthy_proxies(self, *, actor: str = "runtime") -> int:
@@ -1005,7 +1009,7 @@ class ProxyService:
         excluded_proxy_id: int,
         actor: str,
     ) -> tuple[int, ...]:
-        """Probe every enabled alternative and return only healthy endpoint IDs."""
+        """Check preferred alternatives in bounded batches within a recovery budget."""
 
         async with self._session_factory() as session:
             candidate_ids = tuple(
@@ -1016,21 +1020,38 @@ class ProxyService:
                         ProxyEndpoint.enabled.is_(True),
                         ProxyEndpoint.id != excluded_proxy_id,
                     )
-                    .order_by(ProxyEndpoint.id)
+                    .order_by(
+                        case((ProxyEndpoint.status == ProxyStatus.HEALTHY, 0), else_=1),
+                        ProxyEndpoint.last_checked_at.desc(),
+                        ProxyEndpoint.id,
+                    )
                 )
             )
         if not candidate_ids:
             return ()
 
-        results = await asyncio.gather(
-            *(self._check_proxy_for_route(proxy_id, actor=actor) for proxy_id in candidate_ids),
-            return_exceptions=True,
-        )
-        return tuple(
-            proxy_id
-            for proxy_id, result in zip(candidate_ids, results, strict=True)
-            if isinstance(result, ProxyCheckResult) and result.healthy
-        )
+        healthy_ids: list[int] = []
+
+        async def check(proxy_id: int) -> None:
+            try:
+                result = await self._check_proxy_for_route(proxy_id, actor=actor)
+            except (ConflictError, NotFoundError, ProxyInputError):
+                return
+            if result.healthy:
+                healthy_ids.append(proxy_id)
+
+        try:
+            async with asyncio.timeout(max(1.0, self._settings.proxy_check_timeout_seconds * 3)):
+                for start in range(0, len(candidate_ids), 10):
+                    await asyncio.gather(
+                        *(check(proxy_id) for proxy_id in candidate_ids[start:start + 10]),
+                        return_exceptions=True,
+                    )
+                    if healthy_ids:
+                        break
+        except TimeoutError:
+            pass
+        return tuple(sorted(healthy_ids))
 
     async def _check_proxy_for_route(self, proxy_id: int, *, actor: str) -> ProxyCheckResult:
         """Return one recent health probe for route selection.
@@ -1447,6 +1468,8 @@ class ProxyService:
                 response = await client.get(self._settings.proxy_check_url)
                 response.raise_for_status()
                 observed_ip = self._extract_ip(response)
+                if observed_ip is None:
+                    raise ValueError("proxy check returned no valid IP address")
                 return _ProxyProbeResult(
                     healthy=True,
                     latency_ms=round((time.perf_counter() - started) * 1000),
@@ -1471,8 +1494,8 @@ class ProxyService:
 
         MTProxy does not transport HTTP traffic, so testing it through ipify
         would falsely mark every valid route as broken.  This opens a disposable
-        unauthorised Telethon connection, performs no API calls and disconnects
-        immediately after Telegram accepts the transport.
+        unauthorised Telethon connection without login, messages or profile
+        mutations and disconnects after Telegram accepts the transport.
         """
 
         api = self._settings.telegram_api
@@ -1490,6 +1513,7 @@ class ProxyService:
         client = None
         started = time.perf_counter()
         try:
+            secret = _validate_mtproto_secret(secret)
             client = TelegramClient(
                 StringSession(),
                 api[0],
@@ -1514,11 +1538,22 @@ class ProxyService:
                 error=None,
             )
         except Exception as exc:  # noqa: BLE001 - turn transport failures into a stable UI status
+            if isinstance(exc, ProxyInputError):
+                error = "Некорректный secret MTProto: обновите адрес прокси"
+            elif isinstance(exc, TimeoutError):
+                error = "MTProto: Telegram не ответил за отведённое время; проверьте сервер и порт"
+            elif isinstance(exc, ConnectionError):
+                error = (
+                    "MTProto: сервер закрыл или не подтвердил подключение; "
+                    "проверьте secret и режим classic/dd/ee"
+                )
+            else:
+                error = f"{type(exc).__name__}: MTProto-соединение с Telegram не установлено"
             return _ProxyProbeResult(
                 healthy=False,
                 latency_ms=None,
                 observed_ip=None,
-                error=(f"{type(exc).__name__}: MTProto-соединение с Telegram не установлено"),
+                error=error,
             )
         finally:
             if client is not None:
@@ -1723,12 +1758,21 @@ class ProxyService:
             await session.commit()
 
     async def check_proxy(self, proxy_id: int, *, actor: str = "control-bot") -> ProxyCheckResult:
+        async with self._health_probe_semaphore:
+            return await self._check_proxy(proxy_id, actor=actor)
+
+    async def _check_proxy(self, proxy_id: int, *, actor: str) -> ProxyCheckResult:
         async with self._session_factory() as session:
             endpoint = await session.get(ProxyEndpoint, proxy_id)
             if endpoint is None:
                 raise NotFoundError("прокси не найден")
             if not endpoint.enabled:
                 raise ConflictError("перед проверкой включите прокси")
+            expected_settings = (
+                endpoint.fingerprint, endpoint.password_encrypted, endpoint.protocol,
+                endpoint.host, endpoint.port,
+                endpoint.username, endpoint.updated_at, endpoint.last_checked_at,
+            )
             try:
                 password = self._cipher.decrypt(endpoint.password_encrypted)
                 is_mtproto = endpoint.protocol == ProxyProtocol.MTPROTO
@@ -1748,11 +1792,27 @@ class ProxyService:
             )
         else:
             probe = await self._probe_proxy_url(proxy_url)
+        if probe.error == "не настроены Telegram API-креды для проверки MTProto":
+            raise ConflictError(
+                "Для проверки MTProto настройте Telegram API ID и API Hash. "
+                "Состояние прокси не изменено: подключение не проверялось"
+            )
 
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
             endpoint = await session.get(ProxyEndpoint, proxy_id)
             if endpoint is None:
                 raise NotFoundError("прокси не найден")
+            observed_settings = (
+                endpoint.fingerprint, endpoint.password_encrypted, endpoint.protocol,
+                endpoint.host, endpoint.port,
+                endpoint.username, endpoint.updated_at, endpoint.last_checked_at,
+            )
+            if observed_settings != expected_settings or not endpoint.enabled:
+                raise ConflictError(
+                    "Настройки прокси изменились во время проверки. "
+                    "Откройте актуальную карточку и проверьте заново"
+                )
             previous_status = endpoint.status
             previous_ip = endpoint.observed_ip
             endpoint.last_checked_at = utc_now()
@@ -1813,7 +1873,19 @@ class ProxyService:
 
         async def guarded(proxy_id: int) -> ProxyCheckResult:
             async with semaphore:
-                return await self.check_proxy(proxy_id, actor=actor)
+                try:
+                    return await self.check_proxy(proxy_id, actor=actor)
+                except Exception as exc:  # noqa: BLE001 - one changed route must not stop the batch
+                    try:
+                        item = await self.get_proxy(proxy_id)
+                        status = item.proxy.status
+                    except NotFoundError:
+                        status = ProxyStatus.UNKNOWN
+                    error = (
+                        str(exc) if isinstance(exc, (ConflictError, NotFoundError, ProxyInputError))
+                        else f"{type(exc).__name__}: проверка прокси не завершилась"
+                    )
+                    return ProxyCheckResult(proxy_id, False, status, None, None, error)
 
         return list(await asyncio.gather(*(guarded(proxy_id) for proxy_id in ids)))
 

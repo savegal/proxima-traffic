@@ -6,9 +6,9 @@ import asyncio
 import logging
 from html import escape
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -26,15 +26,24 @@ from proxima_traffic.bot.middleware import (
     record_callback_telegram_api,
     start_callback_telegram_api,
 )
-from proxima_traffic.bot.panel import remember_recovered_panel, screen_is_uneditable
+from proxima_traffic.bot.panel import (
+    answer_panel_input,
+    edit_panel_message,
+)
 from proxima_traffic.bot.states import StoryViewerCreateState
-from proxima_traffic.bot.story_ui import add_story_pages, story_mode_label, story_next_run_text
+from proxima_traffic.bot.story_ui import (
+    add_story_pages,
+    story_mode_label,
+    story_next_run_text,
+    story_results_screen,
+)
 from proxima_traffic.bot.ui import fit_panel_text, polish_markup, screen_title, section
 from proxima_traffic.direct_messages import DirectMessageService
 from proxima_traffic.models import (
     Account,
     StoryViewerCampaignStatus,
     SubscriberList,
+    SubscriberSegment,
     ensure_utc,
     utc_now,
 )
@@ -54,6 +63,20 @@ if TYPE_CHECKING:
 story_viewer_router = Router(name="story_viewer")
 
 PAGE_SIZE = 8
+
+VIEWER_SEGMENT_LABELS = {
+    SubscriberSegment.ALL: "Все подписчики",
+    SubscriberSegment.PREMIUM: "Только Telegram Premium",
+    SubscriberSegment.NON_PREMIUM: "Без Telegram Premium",
+}
+
+
+def _viewer_segment_label(value: SubscriberSegment | str | None) -> str:
+    try:
+        segment = SubscriberSegment(value) if value is not None else SubscriberSegment.ALL
+    except ValueError:
+        segment = SubscriberSegment.ALL
+    return VIEWER_SEGMENT_LABELS.get(segment, "Все подписчики")
 
 
 # ---------------------------------------------------------------------------
@@ -76,18 +99,23 @@ def story_viewer_home_text(dashboard: StoryViewerDashboard) -> str:
         ),
         "",
         "Просмотр активных историй из базы с настраиваемыми задержками и реакциями. "
-        "Уведомления о реакциях зависят от настроек Telegram получателя. "
-        "что привлекает целевой трафик на ваш профиль.",
+        "Уведомления о реакциях зависят от настроек Telegram получателя и привлекают "
+        "внимание к профилю аккаунта.",
         "",
         section("Статистика просмотров"),
         f"• Активных кампаний: <b>{dashboard.active_campaign_count}</b>"
         f" / {dashboard.campaign_count}",
-        f"• Просмотрено историй: <b>{dashboard.total_stories_viewed:,}</b>",
-        f"• Отправлено реакций: <b>{dashboard.total_reactions_sent:,}</b>",
+        f"• Реальные просмотры: <b>{dashboard.live_views:,}</b>",
+        f"• Реальные реакции: <b>{dashboard.live_reactions:,}</b>",
+        f"• Симуляция: <b>{dashboard.simulated_views:,}</b> просмотров · "
+        f"<b>{dashboard.simulated_reactions:,}</b> реакций",
+        f"• Старые результаты без режима: <b>{dashboard.unknown_views:,}</b> просмотров · "
+        f"<b>{dashboard.unknown_reactions:,}</b> реакций",
         f"• Успешных задач: <b>{dashboard.succeeded_tasks:,}</b>",
         f"• Пропущено (нет историй/приватность): <b>{dashboard.skipped_tasks:,}</b>",
         f"• В очереди на просмотр: <b>{pending:,}</b>",
-        f"• Режим работы: <b>{'Симуляция' if dashboard.simulated else 'Реальные просмотры'}</b>",
+        f"• Режим новых заказов: <b>{'Симуляция' if dashboard.simulated else 'LIVE'}</b>",
+        "Результаты журнала и защита от повторов сохраняются после удаления заказа.",
     ]
     return "\n".join(lines)
 
@@ -174,6 +202,7 @@ def story_viewer_campaign_text(campaign: StoryViewerCampaignView) -> str:
         "",
         section("Параметры кампании"),
         f"• База подписчиков: <b>{escape(campaign.subscriber_list_name)}</b>",
+        f"• Сегмент: <b>{_viewer_segment_label(campaign.segment)}</b>",
         f"• Отправка реакций: <b>{reaction}</b>",
         f"• Задержка: <b>{campaign.delay_min_seconds} – {campaign.delay_max_seconds} сек.</b>",
         f"• Лимит на аккаунт в день: <b>{campaign.daily_limit_per_account}</b> историй",
@@ -220,6 +249,9 @@ def story_viewer_campaign_text(campaign: StoryViewerCampaignView) -> str:
 
 def story_viewer_campaign_keyboard(campaign: StoryViewerCampaignView) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(
+        text="Результаты и получатели", callback_data=f"story_view:results:{campaign.id}:0"
+    ))
 
     if campaign.status == StoryViewerCampaignStatus.ACTIVE:
         builder.row(
@@ -280,13 +312,49 @@ def story_viewer_select_list_keyboard(
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for sub_list in lists[:20]:
+        username_count = getattr(sub_list, "username_count", None)
+        count_label = (
+            f"{sub_list.member_count:,} · @ {username_count:,}"
+            if username_count is not None
+            else f"{sub_list.member_count:,} чел."
+        )
         builder.row(
             InlineKeyboardButton(
-                text=f"📁 {sub_list.name} ({sub_list.member_count:,} чел.)",
+                text=f"📁 {sub_list.name} ({count_label})",
                 callback_data=f"story_view:set_list:{sub_list.id}",
             )
         )
     add_story_pages(builder, page, total, "story_view:lists")
+    builder.row(
+        InlineKeyboardButton(text="« Отмена", callback_data="story_view:cancel"),
+    )
+    return polish_markup(builder.as_markup())
+
+
+def story_viewer_segment_keyboard(sub_list: SubscriberList | None = None) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    all_label = (
+        f"Все ({sub_list.member_count:,})" if sub_list is not None else "Все подписчики"
+    )
+    prem_label = (
+        f"★ Только Premium ({sub_list.premium_count:,}) · рекомендуется"
+        if sub_list is not None
+        else "★ Только Premium (рекомендуется)"
+    )
+    non_prem_label = (
+        f"Без Premium ({sub_list.non_premium_count:,})"
+        if sub_list is not None
+        else "Без Premium"
+    )
+    builder.row(
+        InlineKeyboardButton(text=prem_label, callback_data="story_view:segment:premium"),
+    )
+    builder.row(
+        InlineKeyboardButton(text=all_label, callback_data="story_view:segment:all"),
+        InlineKeyboardButton(
+            text=non_prem_label, callback_data="story_view:segment:non_premium"
+        ),
+    )
     builder.row(
         InlineKeyboardButton(text="« Отмена", callback_data="story_view:cancel"),
     )
@@ -442,12 +510,22 @@ def story_viewer_accounts_pick_keyboard(
     return polish_markup(builder.as_markup())
 
 
-def story_viewer_confirm_keyboard() -> InlineKeyboardMarkup:
+def story_viewer_confirm_keyboard(*, prioritize_unchecked: bool = True) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
             text="🚀 Запустить просмотр историй",
             callback_data="story_view:launch",
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text=(
+                "🔄 Режим базы: Только новые (переключить)"
+                if prioritize_unchecked
+                else "🔄 Режим базы: Повторная проверка (переключить)"
+            ),
+            callback_data="story_view:toggle_fresh",
         )
     )
     builder.row(
@@ -467,7 +545,7 @@ async def _safe_callback_answer(
     *,
     show_alert: bool | None = None,
 ) -> bool:
-    return await acknowledge_callback(callback, text, show_alert=show_alert)
+    return await acknowledge_callback(callback, text, show_alert=show_alert, wait=False)
 
 
 async def _edit_screen(
@@ -491,19 +569,14 @@ async def _edit_screen(
     answer_task = asyncio.create_task(_safe_callback_answer(callback)) if answer else None
     api_started_at = start_callback_telegram_api()
     try:
-        await callback.message.edit_text(fitted_text, reply_markup=markup)
-    except TelegramBadRequest as exc:
-        if screen_is_uneditable(exc):
-            restored = await callback.message.answer(fitted_text, reply_markup=markup)
-            if isinstance(restored, Message):
-                await remember_recovered_panel(restored)
-        elif "message is not modified" not in str(exc).lower():
-            logger.warning("TelegramBadRequest in story_viewer _edit_screen: %s", exc)
-    except Exception as exc:
-        logger.exception("Unexpected error in story_viewer _edit_screen: %s", exc)
+        updated = await edit_panel_message(
+            callback.message, fitted_text, markup,
+            is_current=lambda: callback_is_current(callback),
+        )
+        if updated:
+            mark_callback_screen_updated()
     finally:
         record_callback_telegram_api(api_started_at, operation="edit")
-        mark_callback_screen_updated()
         if answer_task is not None:
             await answer_task
 
@@ -511,6 +584,18 @@ async def _edit_screen(
 # ---------------------------------------------------------------------------
 # Router Handlers
 # ---------------------------------------------------------------------------
+
+
+@story_viewer_router.callback_query(F.data.regexp(r"^story_view:results:\d+:\d+$"))
+async def handle_story_viewer_results(callback: CallbackQuery, story_viewer: StoryViewerService):
+    _, _, campaign_id, page = callback.data.split(":")
+    try:
+        report = await story_viewer.list_results(int(campaign_id), int(page))
+    except ValueError as exc:
+        await _safe_callback_answer(callback, str(exc), show_alert=True)
+        return
+    text, markup = story_results_screen(report)
+    await _edit_screen(callback, text, markup)
 
 
 @story_viewer_router.callback_query(F.data == "story_view:home")
@@ -579,15 +664,15 @@ async def handle_story_viewer_view(
     callback: CallbackQuery,
     story_viewer: StoryViewerService,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     if len(parts) < 3 or not parts[2].isdigit():
+        await _safe_callback_answer(callback)
         return
 
     camp_id = int(parts[2])
     campaign = await story_viewer.get_campaign(camp_id)
     if campaign is None:
-        await _safe_callback_answer(callback, "Кампания не найдена")
+        await _safe_callback_answer(callback, "Кампания не найдена", show_alert=True)
         return
 
     text = story_viewer_campaign_text(campaign)
@@ -625,7 +710,11 @@ async def handle_story_viewer_toggle_acc(
     camp_id = int(parts[2])
     acc_id = int(parts[3])
     page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-    enabled = await story_viewer.toggle_campaign_account(camp_id, acc_id)
+    try:
+        enabled = await story_viewer.toggle_campaign_account(camp_id, acc_id)
+    except ValueError as exc:
+        await _safe_callback_answer(callback, str(exc), show_alert=True)
+        return
     await _safe_callback_answer(callback, "Включён" if enabled else "Отключён")
     accounts = await story_viewer.list_accounts_for_campaign(camp_id)
     text = (
@@ -719,12 +808,17 @@ async def handle_story_viewer_new(
     await _safe_callback_answer(callback)
     await state.clear()
     await state.set_state(StoryViewerCreateState.name)
+    if isinstance(callback.message, Message):
+        await state.update_data(
+            origin_chat_id=callback.message.chat.id,
+            origin_message_id=callback.message.message_id,
+        )
 
     builder = InlineKeyboardBuilder()
     builder.row(InlineKeyboardButton(text="« Отмена", callback_data="story_view:cancel"))
 
     text = (
-        screen_title("Шаг 1 из 7: Название кампании")
+        screen_title("Шаг 1 из 8: Название кампании")
         + "\n\n"
         + "Введите название кампании (например, <code>Просмотр ЦА Инвесторы</code>):"
     )
@@ -739,15 +833,16 @@ async def handle_story_viewer_name_input(
 ) -> None:
     name = (message.text or "").strip()
     if not 2 <= len(name) <= 100:
-        await message.answer("Пожалуйста, введите корректное название (от 2 до 100 символов).")
+        await answer_panel_input(
+            message, state, "Пожалуйста, введите корректное название (от 2 до 100 символов)."
+        )
         return
 
-    await state.update_data(name=name)
-    await state.set_state(StoryViewerCreateState.subscriber_list)
-
+    await state.update_data(name=name, prioritize_unchecked=True)
     lists, total = await direct_messages.list_ready_subscriber_lists(0, 20)
     if not lists:
-        await message.answer(
+        await answer_panel_input(
+            message, state,
             "Нет готовых баз. Загрузите базу в разделе «База подписчиков».",
             reply_markup=polish_markup(
                 InlineKeyboardBuilder()
@@ -758,13 +853,43 @@ async def handle_story_viewer_name_input(
         await state.clear()
         return
 
+    if total == 1 and len(lists) == 1:
+        primary = lists[0]
+        await state.update_data(
+            subscriber_list_id=primary.id,
+            subscriber_list_name=primary.name,
+        )
+        await state.set_state(StoryViewerCreateState.segment)
+        premium_count = int(getattr(primary, "premium_count", 0) or 0)
+        username_count = int(getattr(primary, "username_count", 0) or 0)
+        text = (
+            screen_title("Шаг 2 из 8: Выбор сегмента аудитории")
+            + "\n\n"
+            + f"Кампания: <b>{escape(name)}</b>\n"
+            + f"База: <b>{escape(primary.name)}</b>\n"
+            + f"Всего: <b>{primary.member_count:,}</b> · Premium: <b>{premium_count:,}</b> · "
+            + f"С @username: <b>{username_count:,}</b>\n\n"
+            + "Пользователи с Telegram Premium публикуют истории значительно чаще. "
+            + "Выберите сегмент аудитории:"
+        )
+        await answer_panel_input(
+            message,
+            state,
+            fit_panel_text(text),
+            reply_markup=story_viewer_segment_keyboard(primary),
+        )
+        return
+
+    await state.set_state(StoryViewerCreateState.subscriber_list)
+
     text = (
-        screen_title("Шаг 2 из 7: Выбор базы подписчиков")
+        screen_title("Шаг 2 из 8: Выбор базы подписчиков")
         + "\n\n"
         + f"Кампания: <b>{escape(name)}</b>\n\n"
         + "Выберите базу подписчиков, чьи активные истории будут просматриваться:"
     )
-    await message.answer(
+    await answer_panel_input(
+        message, state,
         fit_panel_text(text),
         reply_markup=story_viewer_select_list_keyboard(lists, total=total),
     )
@@ -776,7 +901,6 @@ async def handle_story_viewer_name_input(
 async def handle_story_view_list_page(
     callback: CallbackQuery, direct_messages: DirectMessageService
 ) -> None:
-    await _safe_callback_answer(callback)
     page = int(callback.data.split(":")[-1])
     lists, total = await direct_messages.list_ready_subscriber_lists(page, 20)
     await _edit_screen(
@@ -794,27 +918,56 @@ async def handle_story_viewer_set_list(
     state: FSMContext,
     direct_messages: DirectMessageService,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     if len(parts) < 3 or not parts[2].isdigit():
+        await _safe_callback_answer(callback)
         return
     list_id = int(parts[2])
 
     sub_list = await direct_messages.get_subscriber_list(list_id)
     if sub_list is None:
-        await _safe_callback_answer(callback, "База не найдена")
+        await _safe_callback_answer(callback, "База не найдена", show_alert=True)
         return
 
     await state.update_data(subscriber_list_id=list_id, subscriber_list_name=sub_list.name)
-    await state.set_state(StoryViewerCreateState.send_reaction)
+    await state.set_state(StoryViewerCreateState.segment)
 
     text = (
-        screen_title("Шаг 3 из 7: Режим реакций")
+        screen_title("Шаг 2 из 8: Выбор сегмента аудитории")
         + "\n\n"
-        + f"База подписчиков: <b>{escape(sub_list.name)}</b> ({sub_list.member_count:,} чел.)\n\n"
+        + f"База подписчиков: <b>{escape(sub_list.name)}</b>\n"
+        + f"Всего: <b>{sub_list.member_count:,}</b> · Premium: <b>{sub_list.premium_count:,}</b> · "
+        + f"С @username: <b>{sub_list.username_count:,}</b>\n\n"
+        + "Выберите сегмент аудитории для просмотра историй:"
+    )
+    await _edit_screen(callback, text, story_viewer_segment_keyboard(sub_list))
+
+
+@story_viewer_router.callback_query(
+    StoryViewerCreateState.segment, F.data.startswith("story_view:segment:")
+)
+async def handle_story_viewer_segment(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    raw_segment = callback.data.split(":")[-1]
+    try:
+        segment = SubscriberSegment(raw_segment)
+    except ValueError:
+        await _safe_callback_answer(callback, "Неизвестный сегмент", show_alert=True)
+        return
+    await state.update_data(segment=segment.value)
+    await state.set_state(StoryViewerCreateState.send_reaction)
+    data = await state.get_data()
+
+    text = (
+        screen_title("Шаг 3 из 8: Режим реакций")
+        + "\n\n"
+        + f"База подписчиков: <b>{escape(data.get('subscriber_list_name', ''))}</b>\n"
+        + f"Сегмент: <b>{_viewer_segment_label(segment)}</b>\n\n"
         + "Желаете ли вы отправлять реакцию (лайк) на активную историю пользователя?\n\n"
         + "• <b>Просмотр + Реакция</b>: просмотр и реакция на последнюю выбранную историю. "
-        "Максимальная конверсия и внимание к вашему профилю!\n"
+        "Реакция и просмотр учитываются отдельно. Уведомление и внимание не гарантируются.\n"
         + "• <b>Только просмотр</b>: засчитывается просмотр истории без реакции."
     )
     await _edit_screen(callback, text, story_viewer_reaction_keyboard())
@@ -827,7 +980,6 @@ async def handle_story_viewer_reaction_mode(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     send_rx = parts[2] == "yes"
     await state.update_data(send_reaction=send_rx)
@@ -835,7 +987,7 @@ async def handle_story_viewer_reaction_mode(
     if send_rx:
         await state.set_state(StoryViewerCreateState.reaction_emoji)
         text = (
-            screen_title("Шаг 3.1: Выбор эмодзи реакции")
+            screen_title("Шаг 3.1 из 8: Выбор эмодзи реакции")
             + "\n\n"
             + "Выберите эмодзи реакции, которая будет ставиться на просмотренные истории, "
             + "или напишите свой эмодзи (или несколько через запятую):"
@@ -845,7 +997,7 @@ async def handle_story_viewer_reaction_mode(
         await state.update_data(reaction_emoji="🔥")
         await state.set_state(StoryViewerCreateState.delay_range)
         text = (
-            screen_title("Шаг 4 из 7: Задержка между просмотрами")
+            screen_title("Шаг 4 из 8: Задержка между просмотрами")
             + "\n\n"
             + "Выберите интервал случайных задержек между просмотрами историй с одного аккаунта:"
         )
@@ -859,14 +1011,13 @@ async def handle_story_viewer_emoji_choice(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     chosen = parts[2] if len(parts) > 2 else "🔥"
     await state.update_data(reaction_emoji=chosen)
 
     await state.set_state(StoryViewerCreateState.delay_range)
     text = (
-        screen_title("Шаг 4 из 7: Задержка между действиями")
+        screen_title("Шаг 4 из 8: Задержка между действиями")
         + "\n\n"
         + f"Выбрана реакция: <b>{chosen}</b>\n\n"
         + "Выберите интервал случайных задержек между действиями с одного аккаунта:"
@@ -883,18 +1034,21 @@ async def handle_story_viewer_emoji_text_input(
     try:
         custom_emoji = normalize_story_reactions(custom_emoji)
     except ValueError as exc:
-        await message.answer(escape(str(exc)), reply_markup=story_viewer_emoji_keyboard())
+        await answer_panel_input(
+            message, state, escape(str(exc)), reply_markup=story_viewer_emoji_keyboard()
+        )
         return
     await state.update_data(reaction_emoji=custom_emoji)
 
     await state.set_state(StoryViewerCreateState.delay_range)
     text = (
-        screen_title("Шаг 4 из 7: Задержка между действиями")
+        screen_title("Шаг 4 из 8: Задержка между действиями")
         + "\n\n"
         + f"Выбрана реакция: <b>{custom_emoji}</b>\n\n"
         + "Выберите интервал случайных задержек между действиями с одного аккаунта:"
     )
-    await message.answer(
+    await answer_panel_input(
+        message, state,
         fit_panel_text(text),
         reply_markup=story_viewer_delays_keyboard(),
     )
@@ -907,7 +1061,6 @@ async def handle_story_viewer_delay_choice(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     min_delay = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 5
     max_delay = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 15
@@ -916,7 +1069,7 @@ async def handle_story_viewer_delay_choice(
     await state.set_state(StoryViewerCreateState.daily_limit)
 
     text = (
-        screen_title("Шаг 5 из 7: Дневной лимит на аккаунт")
+        screen_title("Шаг 5 из 8: Дневной лимит на аккаунт")
         + "\n\n"
         + f"Задержка: <b>{min_delay} – {max_delay} сек.</b>\n\n"
         + "Сколько просмотров историй в сутки может совершать один аккаунт? "
@@ -933,19 +1086,45 @@ async def handle_story_viewer_limit_choice(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     limit = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 100
     await state.update_data(daily_limit=limit)
 
     await state.set_state(StoryViewerCreateState.max_targets)
     text = (
-        screen_title("Шаг 6 из 7: Объем пользователей для проверки")
+        screen_title("Шаг 6 из 8: Объем пользователей для проверки")
         + "\n\n"
         + f"Лимит на аккаунт: <b>{limit} историй/день</b>\n\n"
-        + "Сколько пользователей из выбранной базы проверить на наличие активных историй?"
+        + "Выберите объём пользователей из базы или введите своё число (от 1 до 1 000 000):"
     )
     await _edit_screen(callback, text, story_viewer_targets_keyboard())
+
+
+async def _enter_viewer_accounts_step(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    story_viewer: StoryViewerService,
+    targets: int,
+) -> None:
+    await state.update_data(max_targets=targets)
+    await state.set_state(StoryViewerCreateState.accounts)
+    accounts = await story_viewer.list_available_accounts()
+
+    text = (
+        screen_title("Шаг 7 из 8: Выбор аккаунтов для просмотра")
+        + "\n\n"
+        + f"Объём проверки: <b>{targets:,} чел.</b>\n"
+        + f"Доступно активных аккаунтов: <b>{len(accounts)} шт.</b>\n\n"
+        + "Выберите, какие аккаунты будут смотреть истории и ставить реакции. "
+        + "Вы можете использовать сразу все аккаунты или выбрать конкретные:"
+    )
+    selected_ids = {a.id for a in accounts}
+    await state.update_data(selected_account_ids=list(selected_ids))
+    markup = story_viewer_accounts_pick_keyboard(list(accounts), selected_ids)
+    if isinstance(target, CallbackQuery):
+        await _edit_screen(target, text, markup)
+    else:
+        await answer_panel_input(target, state, fit_panel_text(text), reply_markup=markup)
 
 
 @story_viewer_router.callback_query(
@@ -956,27 +1135,31 @@ async def handle_story_viewer_targets_choice(
     state: FSMContext,
     story_viewer: StoryViewerService,
 ) -> None:
-    await _safe_callback_answer(callback)
     parts = callback.data.split(":") if callback.data else []
     targets = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 500
-    await state.update_data(max_targets=targets)
+    await _enter_viewer_accounts_step(callback, state, story_viewer, targets)
 
-    # Move to accounts selection step
-    await state.set_state(StoryViewerCreateState.accounts)
-    accounts = await story_viewer.list_available_accounts()
 
-    text = (
-        screen_title("Шаг 7 из 7: Выбор аккаунтов для просмотра")
-        + "\n\n"
-        + f"Доступно активных аккаунтов: <b>{len(accounts)} шт.</b>\n\n"
-        + "Выберите, какие аккаунты будут смотреть истории и ставить реакции. "
-        + "Вы можете использовать сразу все аккаунты или выбрать конкретные:"
-    )
-    selected_ids = {a.id for a in accounts}
-    await state.update_data(selected_account_ids=list(selected_ids))
-    await _edit_screen(
-        callback, text, story_viewer_accounts_pick_keyboard(list(accounts), selected_ids)
-    )
+@story_viewer_router.message(StoryViewerCreateState.max_targets)
+async def handle_story_viewer_targets_text_input(
+    message: Message,
+    state: FSMContext,
+    story_viewer: StoryViewerService,
+) -> None:
+    raw = (message.text or "").strip().replace(" ", "")
+    try:
+        targets = int(raw)
+    except ValueError:
+        targets = 0
+    if not 1 <= targets <= 1_000_000:
+        await answer_panel_input(
+            message,
+            state,
+            "Введите целое число от 1 до 1 000 000 или выберите вариант кнопкой ниже.",
+            reply_markup=story_viewer_targets_keyboard(),
+        )
+        return
+    await _enter_viewer_accounts_step(message, state, story_viewer, targets)
 
 
 @story_viewer_router.callback_query(
@@ -985,7 +1168,6 @@ async def handle_story_viewer_targets_choice(
 async def handle_story_viewer_account_page(
     callback: CallbackQuery, state: FSMContext, story_viewer: StoryViewerService
 ) -> None:
-    await _safe_callback_answer(callback)
     page = int(callback.data.split(":")[-1])
     accounts = await story_viewer.list_available_accounts()
     data = await state.get_data()
@@ -1005,10 +1187,13 @@ async def handle_story_viewer_acc_all(
     state: FSMContext,
     story_viewer: StoryViewerService,
 ) -> None:
-    await _safe_callback_answer(callback)
     accounts = await story_viewer.list_available_accounts()
-
     all_ids = [a.id for a in accounts]
+    if not all_ids:
+        await _safe_callback_answer(
+            callback, "Нет доступных аккаунтов для запуска", show_alert=True
+        )
+        return
     await state.update_data(account_ids=all_ids)
     await _show_confirm_screen(callback, state)
 
@@ -1023,6 +1208,7 @@ async def handle_story_viewer_acc_toggle(
 ) -> None:
     parts = callback.data.split(":") if callback.data else []
     if len(parts) < 4 or not parts[3].isdigit():
+        await _safe_callback_answer(callback)
         return
     acc_id = int(parts[3])
 
@@ -1040,7 +1226,7 @@ async def handle_story_viewer_acc_toggle(
     accounts = await story_viewer.list_available_accounts()
 
     text = (
-        screen_title("Шаг 7 из 7: Выбор аккаунтов для просмотра")
+        screen_title("Шаг 7 из 8: Выбор аккаунтов для просмотра")
         + "\n\n"
         + f"Выбрано аккаунтов: <b>{len(selected_ids)}</b> из {len(accounts)}\n\n"
         + "Нажимайте на аккаунты для переключения, затем нажмите «Подтвердить выбранные»:"
@@ -1051,6 +1237,7 @@ async def handle_story_viewer_acc_toggle(
         story_viewer_accounts_pick_keyboard(
             list(accounts), selected_ids, data.get("account_page", 0)
         ),
+        answer=False,
     )
 
 
@@ -1061,14 +1248,26 @@ async def handle_story_viewer_acc_done(
     callback: CallbackQuery,
     state: FSMContext,
 ) -> None:
-    await _safe_callback_answer(callback)
     data = await state.get_data()
     selected_ids = data.get("selected_account_ids", [])
     if not selected_ids:
-        await _safe_callback_answer(callback, "Выберите хотя бы один аккаунт!")
+        await _safe_callback_answer(callback, "Выберите хотя бы один аккаунт!", show_alert=True)
         return
 
     await state.update_data(account_ids=selected_ids)
+    await _show_confirm_screen(callback, state)
+
+
+@story_viewer_router.callback_query(
+    StoryViewerCreateState.confirm, F.data == "story_view:toggle_fresh"
+)
+async def handle_story_viewer_toggle_fresh(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    data = await state.get_data()
+    current = bool(data.get("prioritize_unchecked", True))
+    await state.update_data(prioritize_unchecked=not current)
     await _show_confirm_screen(callback, state)
 
 
@@ -1078,6 +1277,7 @@ async def _show_confirm_screen(callback: CallbackQuery, state: FSMContext) -> No
 
     name = data.get("name", "Кампания")
     list_name = data.get("subscriber_list_name", "")
+    segment = data.get("segment", SubscriberSegment.ALL.value)
     send_rx = data.get("send_reaction", True)
     emoji = data.get("reaction_emoji", "🔥")
     delay_min = data.get("delay_min", 5)
@@ -1085,13 +1285,19 @@ async def _show_confirm_screen(callback: CallbackQuery, state: FSMContext) -> No
     daily_limit = data.get("daily_limit", 100)
     targets = data.get("max_targets", 500)
     acc_ids = data.get("account_ids", [])
+    prioritize_unchecked = bool(data.get("prioritize_unchecked", True))
+    fresh_label = (
+        "Только новые (без повторов)" if prioritize_unchecked else "Повторная проверка базы"
+    )
 
     lines = [
-        screen_title("Подтверждение запуска кампании"),
+        screen_title("Шаг 8 из 8: Подтверждение запуска кампании"),
         "",
         section("Параметры запуска"),
         f"• Название: <b>{escape(name)}</b>",
         f"• База подписчиков: <b>{escape(list_name)}</b>",
+        f"• Сегмент: <b>{_viewer_segment_label(segment)}</b>",
+        f"• Прогресс по базе: <b>{fresh_label}</b>",
         f"• Режим реакций: <b>{'Да (' + escape(emoji) + ')' if send_rx else 'Только просмотр'}</b>",
         f"• Задержка между действиями: <b>{delay_min} – {delay_max} сек.</b>",
         f"• Лимит на аккаунт: <b>{daily_limit} историй/день</b>",
@@ -1102,7 +1308,11 @@ async def _show_confirm_screen(callback: CallbackQuery, state: FSMContext) -> No
         "чередованием активных аккаунтов и защитой от Flood Wait.",
         "Нажмите кнопку ниже для старта:",
     ]
-    await _edit_screen(callback, "\n".join(lines), story_viewer_confirm_keyboard())
+    await _edit_screen(
+        callback,
+        "\n".join(lines),
+        story_viewer_confirm_keyboard(prioritize_unchecked=prioritize_unchecked),
+    )
 
 
 @story_viewer_router.callback_query(StoryViewerCreateState.confirm, F.data == "story_view:launch")
@@ -1116,12 +1326,17 @@ async def handle_story_viewer_launch(
     if not all(key in data for key in ("name", "subscriber_list_id", "account_ids")):
         await state.clear()
         await _edit_screen(
-            callback, "Мастер устарел. Создайте кампанию заново.", story_viewer_home_keyboard()
+            callback,
+            "Мастер устарел. Создайте кампанию заново.",
+            story_viewer_home_keyboard(),
+            answer=False,
         )
         return
 
     name = data["name"]
     list_id = data["subscriber_list_id"]
+    segment = SubscriberSegment(data.get("segment") or SubscriberSegment.ALL.value)
+    prioritize_unchecked = bool(data.get("prioritize_unchecked", True))
     send_rx = data.get("send_reaction", True)
     emoji = data.get("reaction_emoji", "🔥")
     delay_min = data.get("delay_min", 5)
@@ -1131,6 +1346,8 @@ async def handle_story_viewer_launch(
     acc_ids = data.get("account_ids")
 
     try:
+        request_key = data.get("request_key") or uuid4().hex
+        await state.update_data(request_key=request_key)
         campaign = await story_viewer.create_campaign(
             name=name,
             subscriber_list_id=list_id,
@@ -1142,6 +1359,9 @@ async def handle_story_viewer_launch(
             max_targets=targets,
             account_ids=acc_ids,
             auto_start=True,
+            request_key=request_key,
+            segment=segment,
+            prioritize_unchecked=prioritize_unchecked,
         )
     except Exception as exc:  # noqa: BLE001
         await _edit_screen(
@@ -1155,6 +1375,7 @@ async def handle_story_viewer_launch(
                 )
                 .as_markup()
             ),
+            answer=False,
         )
         return
 
@@ -1164,4 +1385,4 @@ async def handle_story_viewer_launch(
         + "\n\n"
         + story_viewer_campaign_text(campaign)
     )
-    await _edit_screen(callback, text, story_viewer_campaign_keyboard(campaign))
+    await _edit_screen(callback, text, story_viewer_campaign_keyboard(campaign), answer=False)

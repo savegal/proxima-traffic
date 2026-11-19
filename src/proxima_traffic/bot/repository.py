@@ -67,6 +67,10 @@ from proxima_traffic.models import (
     ReactionTask,
     ReactionTaskStatus,
     RunStatus,
+    StoryTaggingTask,
+    StoryTaskStatus,
+    StoryViewerTask,
+    StoryViewerTaskStatus,
     SubscriberInviteLaunch,
     SubscriberInviteTask,
     Target,
@@ -83,6 +87,21 @@ from proxima_traffic.services import (
     NotFoundError,
     add_audit_event,
 )
+from proxima_traffic.subscriber_overview import (
+    OverviewMode,
+    SubscriberOverview,
+    load_subscriber_overview,
+)
+from proxima_traffic.target_import import (
+    TargetReferenceError,
+    TargetReferenceKind,
+    parse_target_reference,
+)
+
+TARGET_FILTER_LABELS = {
+    "all": "Все", "groups": "Группы", "channels": "Каналы", "unknown": "Тип не определён",
+    "enabled": "Включённые", "disabled": "Выключенные", "problem": "С ошибками",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +151,10 @@ class DashboardStats:
     channel_comment_running_runs: int = 0
     participant_reaction_queued_tasks: int = 0
     participant_reaction_running_tasks: int = 0
+    story_tagging_queued_tasks: int = 0
+    story_tagging_running_tasks: int = 0
+    story_viewer_queued_tasks: int = 0
+    story_viewer_running_tasks: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +338,62 @@ def _launch_membership(anchor: CampaignRun) -> object:
 class AdminRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
+
+    async def subscriber_overview(self, days: int, mode: OverviewMode) -> SubscriberOverview:
+        return await load_subscriber_overview(self._session_factory, days, mode)
+
+    @staticmethod
+    def _target_page(total: int, page: int, page_size: int) -> tuple[int, int]:
+        size = max(1, min(page_size, 500))
+        return min(max(page, 0), max(0, (total - 1) // size)), size
+
+    @staticmethod
+    def _canonical_chat_ref(value: str) -> str:
+        try:
+            parsed = parse_target_reference(value)
+        except TargetReferenceError as exc:
+            raise ConflictError(str(exc)) from exc
+        if parsed.kind == TargetReferenceKind.CHAT_FOLDER:
+            raise ConflictError("папку Telegram нужно импортировать через выбор аккаунта")
+        return parsed.canonical
+
+    @staticmethod
+    def _target_search_conditions(query: str) -> list[object]:
+        tokens = {query}
+        try:
+            tokens.add(parse_target_reference(query).canonical)
+        except TargetReferenceError:
+            pass
+        conditions = []
+        for token in tokens:
+            conditions.extend([
+                func.unicode_casefold(Target.title).contains(token.casefold(), autoescape=True),
+                func.unicode_casefold(Target.chat_ref).contains(token.casefold(), autoescape=True),
+            ])
+        if query.lstrip("-").isdecimal():
+            value = int(query)
+            if -(2**63) <= value < 2**63:
+                conditions.extend([Target.id == value, Target.telegram_peer_id == value])
+        return conditions
+
+    @staticmethod
+    async def _lock_target_list(session: AsyncSession, target_list_id: int) -> TargetList | None:
+        await session.execute(
+            update(TargetList).where(TargetList.id == target_list_id)
+            .values(name=TargetList.name).execution_options(synchronize_session=False)
+        )
+        return await session.get(TargetList, target_list_id, populate_existing=True)
+
+    @staticmethod
+    async def lock_campaign(session: AsyncSession, campaign_id: int) -> Campaign | None:
+        """Read editable content only after taking SQLite's writer lock."""
+        await session.execute(
+            update(Campaign)
+            .where(Campaign.id == campaign_id)
+            .values(enabled=Campaign.enabled)
+            .execution_options(synchronize_session=False)
+        )
+        return await session.get(Campaign, campaign_id, populate_existing=True)
 
     async def record_backup_created(
         self,
@@ -677,6 +756,28 @@ class AdminRepository:
                     )
                 )
             ).one()
+            story_metrics = (
+                await session.execute(
+                    select(
+                        count_subquery(
+                            StoryTaggingTask,
+                            StoryTaggingTask.status == StoryTaskStatus.QUEUED,
+                        ).label("tagging_queued"),
+                        count_subquery(
+                            StoryTaggingTask,
+                            StoryTaggingTask.status == StoryTaskStatus.RUNNING,
+                        ).label("tagging_running"),
+                        count_subquery(
+                            StoryViewerTask,
+                            StoryViewerTask.status == StoryViewerTaskStatus.QUEUED,
+                        ).label("viewer_queued"),
+                        count_subquery(
+                            StoryViewerTask,
+                            StoryViewerTask.status == StoryViewerTaskStatus.RUNNING,
+                        ).label("viewer_running"),
+                    )
+                )
+            ).one()
             blocked_pairs = int(
                 await session.scalar(
                     select(func.count())
@@ -735,6 +836,10 @@ class AdminRepository:
                 channel_comment_running_runs=metric(comment_metrics, "running"),
                 participant_reaction_queued_tasks=metric(participant_reaction_metrics, "queued"),
                 participant_reaction_running_tasks=metric(participant_reaction_metrics, "running"),
+                story_tagging_queued_tasks=metric(story_metrics, "tagging_queued"),
+                story_tagging_running_tasks=metric(story_metrics, "tagging_running"),
+                story_viewer_queued_tasks=metric(story_metrics, "viewer_queued"),
+                story_viewer_running_tasks=metric(story_metrics, "viewer_running"),
             )
 
     async def list_accounts(
@@ -1273,11 +1378,30 @@ class AdminRepository:
             await session.refresh(account)
             return account
 
-    async def list_targets(self, page: int, page_size: int) -> Page[Target]:
+    @staticmethod
+    def _standalone_target_conditions(filter_name: str) -> tuple[object, ...]:
+        if filter_name not in TARGET_FILTER_LABELS:
+            raise ConflictError("неизвестный фильтр чатов")
+        condition = {
+            "all": Target.id.is_not(None),
+            "groups": Target.chat_type.in_(["group", "supergroup"]),
+            "channels": Target.chat_type == "channel",
+            "unknown": Target.chat_type.is_(None),
+            "enabled": and_(Target.approved_by_operator.is_(True),
+                            Target.quality_status != TARGET_QUALITY_BAD),
+            "disabled": Target.approved_by_operator.is_(False),
+            "problem": Target.last_error_code.is_not(None),
+        }[filter_name]
+        return Target.is_standalone.is_(True), condition
+
+    async def list_targets(
+        self, page: int, page_size: int, *, filter_name: str = "all",
+    ) -> Page[Target]:
         normalized_page = max(page, 0)
         async with self._session_factory() as session:
-            condition = Target.is_standalone.is_(True)
+            condition = and_(*self._standalone_target_conditions(filter_name))
             total = await self._count(session, Target, condition)
+            normalized_page, page_size = self._target_page(total, page, page_size)
             items = list(
                 await session.scalars(
                     select(Target)
@@ -1294,6 +1418,7 @@ class AdminRepository:
         async with self._session_factory() as session:
             condition = Target.quality_status == TARGET_QUALITY_BAD
             total = await self._count(session, Target, condition)
+            normalized_page, page_size = self._target_page(total, page, page_size)
             items = list(
                 await session.scalars(
                     select(Target)
@@ -1315,12 +1440,7 @@ class AdminRepository:
         normalized = query.strip()
         if not normalized:
             return []
-        conditions = [
-            Target.title.ilike(f"%{normalized}%"),
-            Target.chat_ref.ilike(f"%{normalized}%"),
-        ]
-        if normalized.isdecimal():
-            conditions.append(Target.id == int(normalized))
+        conditions = self._target_search_conditions(normalized)
         filters = [Target.is_standalone.is_(True), or_(*conditions)]
         if approved_only:
             filters.extend(
@@ -1362,6 +1482,7 @@ class AdminRepository:
                 & (Target.quality_status != TARGET_QUALITY_BAD)
             )
             total = int(await self._count(session, Target, condition) or 0)
+            normalized_page, page_size = self._target_page(total, page, page_size)
             items = list(
                 await session.scalars(
                     select(Target)
@@ -1377,6 +1498,7 @@ class AdminRepository:
         normalized_page = max(page, 0)
         async with self._session_factory() as session:
             total = await self._count(session, TargetList)
+            normalized_page, page_size = self._target_page(total, page, page_size)
             item_count = func.count(TargetListItem.id)
             approved_count = func.sum(
                 case(
@@ -1443,8 +1565,10 @@ class AdminRepository:
         normalized = query.strip()
         if not normalized:
             return []
-        conditions = [TargetList.name.ilike(f"%{normalized}%")]
-        if normalized.isdecimal():
+        conditions = [
+            func.unicode_casefold(TargetList.name).contains(normalized.casefold(), autoescape=True)
+        ]
+        if normalized.isdecimal() and int(normalized) < 2**63:
             conditions.append(TargetList.id == int(normalized))
         item_count = func.count(TargetListItem.id)
         approved_count = func.sum(
@@ -1465,6 +1589,9 @@ class AdminRepository:
                         TargetList.name,
                         item_count.label("item_count"),
                         approved_count.label("approved_count"),
+                        func.sum(case(
+                            (Target.quality_status == TARGET_QUALITY_BAD, 1), else_=0,
+                        )).label("bad_count"),
                     )
                     .outerjoin(
                         TargetListItem,
@@ -1484,13 +1611,17 @@ class AdminRepository:
                 name=str(row.name),
                 item_count=int(row.item_count or 0),
                 approved_count=int(row.approved_count or 0),
+                bad_count=int(row.bad_count or 0),
             )
             for row in rows
         ]
 
     async def available_target_lists(self) -> list[TargetListView]:
-        page = await self.list_target_lists(0, 500)
-        return [item for item in page.items if item.approved_count > 0]
+        page = await self.list_available_target_lists(0, 500)
+        items = list(page.items)
+        for number in range(1, page.pages):
+            items.extend((await self.list_available_target_lists(number, 500)).items)
+        return items
 
     async def list_available_target_lists(
         self,
@@ -1528,6 +1659,7 @@ class AdminRepository:
             total = int(
                 await session.scalar(select(func.count()).select_from(grouped.subquery())) or 0
             )
+            normalized_page, page_size = self._target_page(total, page, page_size)
             rows = (
                 await session.execute(
                     grouped.order_by(TargetList.id.desc())
@@ -1609,7 +1741,7 @@ class AdminRepository:
         if not 1 <= len(normalized) <= 150:
             raise ConflictError("название списка должно содержать от 1 до 150 символов")
         async with self._session_factory() as session:
-            target_list = await session.get(TargetList, target_list_id)
+            target_list = await self._lock_target_list(session, target_list_id)
             if target_list is None:
                 raise NotFoundError("target list not found")
             previous_name = target_list.name
@@ -1626,6 +1758,24 @@ class AdminRepository:
             await session.commit()
         return await self.get_target_list_view(target_list_id)
 
+    @staticmethod
+    def _target_list_filter_conditions(filter_name: str) -> tuple[object, ...]:
+        conditions = {
+            "all": (),
+            "enabled": (TargetListItem.enabled.is_(True),
+                        Target.quality_status != TARGET_QUALITY_BAD),
+            "disabled": (TargetListItem.enabled.is_(False),
+                         Target.quality_status != TARGET_QUALITY_BAD),
+            "bad": (Target.quality_status == TARGET_QUALITY_BAD,),
+            "problem": (Target.quality_status != TARGET_QUALITY_BAD,
+                        Target.last_error_code.is_not(None)),
+            "groups": (Target.chat_type.in_(["group", "supergroup"]),),
+            "channels": (Target.chat_type == "channel",),
+        }
+        if filter_name not in conditions:
+            raise ConflictError("неизвестный фильтр чатов списка")
+        return conditions[filter_name]
+
     async def list_target_list_targets(
         self,
         target_list_id: int,
@@ -1635,35 +1785,11 @@ class AdminRepository:
         filter_name: str = "all",
     ) -> Page[Target]:
         normalized_page = max(page, 0)
-        if filter_name not in {"all", "enabled", "disabled", "bad", "problem"}:
-            raise ConflictError("unknown target list filter")
+        filters = self._target_list_filter_conditions(filter_name)
         async with self._session_factory() as session:
             if await session.get(TargetList, target_list_id) is None:
                 raise NotFoundError("target list not found")
-            conditions = [TargetListItem.target_list_id == target_list_id]
-            if filter_name == "enabled":
-                conditions.extend(
-                    [
-                        TargetListItem.enabled.is_(True),
-                        Target.quality_status != TARGET_QUALITY_BAD,
-                    ]
-                )
-            elif filter_name == "disabled":
-                conditions.extend(
-                    [
-                        TargetListItem.enabled.is_(False),
-                        Target.quality_status != TARGET_QUALITY_BAD,
-                    ]
-                )
-            elif filter_name == "bad":
-                conditions.append(Target.quality_status == TARGET_QUALITY_BAD)
-            elif filter_name == "problem":
-                conditions.extend(
-                    [
-                        Target.quality_status != TARGET_QUALITY_BAD,
-                        Target.last_error_code.is_not(None),
-                    ]
-                )
+            conditions = [TargetListItem.target_list_id == target_list_id, *filters]
             total = int(
                 await session.scalar(
                     select(func.count())
@@ -1673,6 +1799,7 @@ class AdminRepository:
                 )
                 or 0
             )
+            normalized_page, page_size = self._target_page(total, page, page_size)
             rows = (
                 await session.execute(
                     select(Target, TargetListItem.enabled)
@@ -1703,12 +1830,7 @@ class AdminRepository:
         normalized = query.strip()
         if not normalized:
             return []
-        search_conditions = [
-            Target.title.ilike(f"%{normalized}%"),
-            Target.chat_ref.ilike(f"%{normalized}%"),
-        ]
-        if normalized.isdecimal():
-            search_conditions.append(Target.id == int(normalized))
+        search_conditions = self._target_search_conditions(normalized)
         async with self._session_factory() as session:
             if await session.get(TargetList, target_list_id) is None:
                 raise NotFoundError("target list not found")
@@ -1740,7 +1862,7 @@ class AdminRepository:
         if not unique_ids:
             return 0, 0
         async with self._session_factory() as session:
-            if await session.get(TargetList, target_list_id) is None:
+            if await self._lock_target_list(session, target_list_id) is None:
                 raise NotFoundError("target list not found")
             rows = (
                 await session.execute(
@@ -1806,6 +1928,8 @@ class AdminRepository:
         approved: bool,
     ) -> Target:
         async with self._session_factory() as session:
+            if await self._lock_target_list(session, target_list_id) is None:
+                raise NotFoundError("target list not found")
             item = await session.scalar(
                 select(TargetListItem).where(
                     TargetListItem.target_list_id == target_list_id,
@@ -1836,7 +1960,7 @@ class AdminRepository:
 
     async def remove_target_from_list(self, target_list_id: int, target_id: int) -> None:
         async with self._session_factory() as session:
-            target_list = await session.get(TargetList, target_list_id)
+            target_list = await self._lock_target_list(session, target_list_id)
             if target_list is None:
                 raise NotFoundError("target list not found")
             item = await session.scalar(
@@ -1862,7 +1986,7 @@ class AdminRepository:
 
     async def delete_target_list(self, target_list_id: int) -> None:
         async with self._session_factory() as session:
-            target_list = await session.get(TargetList, target_list_id)
+            target_list = await self._lock_target_list(session, target_list_id)
             if target_list is None:
                 raise NotFoundError("target list not found")
             campaign_count = int(
@@ -1956,16 +2080,19 @@ class AdminRepository:
             await session.flush()
         return deleted
 
-    async def set_target_list_approval(self, target_list_id: int, approved: bool) -> int:
+    async def set_target_list_approval(
+        self, target_list_id: int, approved: bool, *, filter_name: str = "all",
+    ) -> int:
+        filters = self._target_list_filter_conditions(filter_name)
         async with self._session_factory() as session:
-            target_list = await session.get(TargetList, target_list_id)
+            target_list = await self._lock_target_list(session, target_list_id)
             if target_list is None:
                 raise NotFoundError("target list not found")
             rows = (
                 await session.execute(
                     select(TargetListItem, Target.quality_status)
                     .join(Target, Target.id == TargetListItem.target_id)
-                    .where(TargetListItem.target_list_id == target_list_id)
+                    .where(TargetListItem.target_list_id == target_list_id, *filters)
                 )
             ).all()
             changed = 0
@@ -1990,6 +2117,7 @@ class AdminRepository:
                     "matched": len(rows),
                     "changed": changed,
                     "skipped_bad": skipped_bad,
+                    "filter": filter_name,
                 },
                 actor="control-bot",
             )
@@ -2003,77 +2131,156 @@ class AdminRepository:
         chat_refs: list[str] | None = None,
         entries: list[TargetSeed] | None = None,
     ) -> tuple[TargetList, int, int]:
+        name = " ".join(name.split())
+        if not 1 <= len(name) <= 150:
+            raise ConflictError("название списка должно содержать от 1 до 150 символов")
+        unique_seeds = self._target_seeds(chat_refs, entries)
+        async with self._session_factory() as session:
+            target_list = TargetList(name=name)
+            session.add(target_list)
+            await self._flush_or_conflict(session, "target list name already exists")
+            _, _, new_targets = await self._add_target_list_entries(
+                session, target_list.id, unique_seeds,
+            )
+            add_audit_event(
+                session,
+                event_type="target_list.created",
+                entity_type="target_list",
+                entity_id=target_list.id,
+                details={"name": name, "items": len(unique_seeds), "new_targets": new_targets},
+                actor="control-bot",
+            )
+            await session.commit()
+            await session.refresh(target_list)
+            return target_list, new_targets, len(unique_seeds) - new_targets
+
+    @classmethod
+    def _target_seeds(
+        cls, chat_refs: list[str] | None, entries: list[TargetSeed] | None,
+    ) -> dict[str, TargetSeed]:
         seeds = [
             TargetSeed(chat_ref=value.strip(), title=value.strip())
             for value in (chat_refs or [])
             if value.strip()
         ]
         seeds.extend(entries or [])
-        unique_seeds = {
-            seed.chat_ref.strip(): TargetSeed(
-                chat_ref=seed.chat_ref.strip(),
-                title=seed.title.strip()[:150] or seed.chat_ref.strip(),
+        unique_seeds = {}
+        for seed in seeds:
+            if not seed.chat_ref.strip():
+                continue
+            chat_ref = cls._canonical_chat_ref(seed.chat_ref)
+            unique_seeds[chat_ref] = TargetSeed(
+                chat_ref=chat_ref,
+                title=seed.title.strip()[:150] or chat_ref,
                 chat_type=seed.chat_type,
                 folder_slug=seed.folder_slug,
                 telegram_peer_id=seed.telegram_peer_id,
             )
-            for seed in seeds
-            if seed.chat_ref.strip()
-        }
         if not unique_seeds:
-            raise ConflictError("target list must contain at least one target")
-        unique_refs = list(unique_seeds)
+            raise ConflictError("добавьте хотя бы один корректный чат или канал")
+        return unique_seeds
+
+    async def append_target_list(
+        self, target_list_id: int, *, chat_refs: list[str] | None = None,
+        entries: list[TargetSeed] | None = None,
+    ) -> tuple[TargetList, int, int]:
+        """Append disabled memberships without changing existing lists or approvals."""
+        seeds = self._target_seeds(chat_refs, entries)
         async with self._session_factory() as session:
-            target_list = TargetList(name=name)
-            session.add(target_list)
-            await self._flush_or_conflict(session, "target list name already exists")
-            existing_targets = list(
-                await session.scalars(select(Target).where(Target.chat_ref.in_(unique_refs)))
+            target_list = await self._lock_target_list(session, target_list_id)
+            if target_list is None:
+                raise NotFoundError("target list not found")
+            added, skipped, new_targets = await self._add_target_list_entries(
+                session, target_list.id, seeds,
             )
-            by_ref = {target.chat_ref: target for target in existing_targets}
-            added = 0
-            for chat_ref in unique_refs:
-                seed = unique_seeds[chat_ref]
-                if chat_ref not in by_ref:
-                    target = Target(
-                        chat_ref=chat_ref,
-                        title=seed.title,
-                        chat_type=seed.chat_type,
-                        folder_slug=seed.folder_slug,
-                        telegram_peer_id=seed.telegram_peer_id,
-                        is_standalone=False,
-                    )
-                    session.add(target)
-                    await session.flush()
-                    by_ref[chat_ref] = target
-                    added += 1
-                else:
-                    existing = by_ref[chat_ref]
-                    if existing.title == existing.chat_ref and seed.title != seed.chat_ref:
-                        existing.title = seed.title
-                    if existing.chat_type is None and seed.chat_type is not None:
-                        existing.chat_type = seed.chat_type
-                    if existing.folder_slug is None and seed.folder_slug is not None:
-                        existing.folder_slug = seed.folder_slug
-                    if existing.telegram_peer_id is None and seed.telegram_peer_id is not None:
-                        existing.telegram_peer_id = seed.telegram_peer_id
-                session.add(
-                    TargetListItem(
-                        target_list_id=target_list.id,
-                        target_id=by_ref[chat_ref].id,
-                    )
-                )
             add_audit_event(
-                session,
-                event_type="target_list.created",
-                entity_type="target_list",
+                session, event_type="target_list.chats_added", entity_type="target_list",
                 entity_id=target_list.id,
-                details={"name": name, "items": len(unique_refs), "new_targets": added},
+                details={"added": added, "already_present": skipped, "new_targets": new_targets},
                 actor="control-bot",
             )
             await session.commit()
-            await session.refresh(target_list)
-            return target_list, added, len(unique_refs) - added
+            return target_list, added, skipped
+
+    @staticmethod
+    async def _add_target_list_entries(
+        session: AsyncSession, target_list_id: int, unique_seeds: dict[str, TargetSeed],
+    ) -> tuple[int, int, int]:
+        unique_refs = list(unique_seeds)
+        existing_targets = list(
+            await session.scalars(select(Target).where(
+                case(
+                    (Target.chat_ref.startswith("@"), func.lower(Target.chat_ref)),
+                    else_=Target.chat_ref,
+                ).in_(unique_refs)
+            ))
+        )
+        by_ref = {
+            target.chat_ref.casefold() if target.chat_ref.startswith("@") else target.chat_ref:
+            target for target in existing_targets
+        }
+        member_ids = set(await session.scalars(
+            select(TargetListItem.target_id).where(
+                TargetListItem.target_list_id == target_list_id,
+                TargetListItem.target_id.in_([target.id for target in existing_targets]),
+            )
+        )) if existing_targets else set()
+        new_targets = 0
+        for chat_ref in unique_refs:
+            seed = unique_seeds[chat_ref]
+            if chat_ref not in by_ref:
+                target = Target(
+                    chat_ref=chat_ref,
+                    title=seed.title,
+                    chat_type=seed.chat_type,
+                    folder_slug=seed.folder_slug,
+                    telegram_peer_id=seed.telegram_peer_id,
+                    is_standalone=False,
+                )
+                session.add(target)
+                by_ref[chat_ref] = target
+                new_targets += 1
+            else:
+                existing = by_ref[chat_ref]
+                if existing.title == existing.chat_ref and seed.title != seed.chat_ref:
+                    existing.title = seed.title
+                if existing.chat_type is None and seed.chat_type is not None:
+                    existing.chat_type = seed.chat_type
+                if existing.folder_slug is None and seed.folder_slug is not None:
+                    existing.folder_slug = seed.folder_slug
+                if existing.telegram_peer_id is None and seed.telegram_peer_id is not None:
+                    existing.telegram_peer_id = seed.telegram_peer_id
+        await session.flush()
+        added = 0
+        for target in by_ref.values():
+            if target.id not in member_ids:
+                session.add(
+                    TargetListItem(
+                        target_list_id=target_list_id,
+                        target_id=target.id,
+                        enabled=False,
+                    )
+                )
+                added += 1
+        return added, len(unique_refs) - added, new_targets
+
+    async def export_target_list(
+        self, target_list_id: int, *, enabled_only: bool = False,
+    ) -> tuple[str, list[str]]:
+        async with self._session_factory() as session:
+            target_list = await session.get(TargetList, target_list_id)
+            if target_list is None:
+                raise NotFoundError("target list not found")
+            conditions = [TargetListItem.target_list_id == target_list_id]
+            if enabled_only:
+                conditions.extend([
+                    TargetListItem.enabled.is_(True), Target.quality_status != TARGET_QUALITY_BAD,
+                ])
+            refs = list(await session.scalars(
+                select(Target.chat_ref).join(TargetListItem, TargetListItem.target_id == Target.id)
+                .where(*conditions).order_by(TargetListItem.id)
+            ))
+            return target_list.name, refs
 
     async def create_target(self, *, chat_ref: str, title: str | None = None) -> Target:
         """Create a standalone chat without requiring an operator alias.
@@ -2082,10 +2289,15 @@ class AdminRepository:
         omits it and starts with the reference until preflight resolves the
         actual Telegram entity and stores its title.
         """
-        fallback_title = chat_ref.strip()[:150] or "Telegram chat"
+        chat_ref = self._canonical_chat_ref(chat_ref)
+        fallback_title = chat_ref[:150]
         requested_title = title.strip()[:150] if title is not None else None
         async with self._session_factory() as session:
-            existing = await session.scalar(select(Target).where(Target.chat_ref == chat_ref))
+            condition = (
+                func.lower(Target.chat_ref) == chat_ref if chat_ref.startswith("@")
+                else Target.chat_ref == chat_ref
+            )
+            existing = await session.scalar(select(Target).where(condition))
             if existing is not None:
                 if existing.is_standalone:
                     raise ConflictError("этот чат уже добавлен")
@@ -2123,15 +2335,29 @@ class AdminRepository:
             return target
 
     async def import_targets(self, chat_refs: list[str]) -> tuple[int, int]:
-        unique_refs = list(dict.fromkeys(value.strip() for value in chat_refs if value.strip()))
+        unique_refs = list(dict.fromkeys(
+            self._canonical_chat_ref(value) for value in chat_refs if value.strip()
+        ))
         if not unique_refs:
             return 0, 0
         async with self._session_factory() as session:
-            existing = set(
+            existing_rows = list(
                 await session.scalars(
-                    select(Target.chat_ref).where(Target.chat_ref.in_(unique_refs))
+                    select(Target).where(case(
+                        (Target.chat_ref.startswith("@"), func.lower(Target.chat_ref)),
+                        else_=Target.chat_ref,
+                    ).in_(unique_refs))
                 )
             )
+            existing = {
+                target.chat_ref.casefold() if target.chat_ref.startswith("@") else target.chat_ref
+                for target in existing_rows
+            }
+            promoted = 0
+            for target in existing_rows:
+                if not target.is_standalone:
+                    target.is_standalone = True
+                    promoted += 1
             new_refs = [value for value in unique_refs if value not in existing]
             session.add_all(Target(chat_ref=value, title=value) for value in new_refs)
             add_audit_event(
@@ -2139,11 +2365,14 @@ class AdminRepository:
                 event_type="target.batch_imported",
                 entity_type="target",
                 entity_id=None,
-                details={"added": len(new_refs), "skipped": len(unique_refs) - len(new_refs)},
+                details={
+                    "added": len(new_refs) + promoted,
+                    "skipped": len(unique_refs) - len(new_refs) - promoted,
+                },
                 actor="control-bot",
             )
             await session.commit()
-            return len(new_refs), len(unique_refs) - len(new_refs)
+            return len(new_refs) + promoted, len(unique_refs) - len(new_refs) - promoted
 
     async def set_target_approval(self, target_id: int, approved: bool) -> Target:
         async with self._session_factory() as session:
@@ -2168,13 +2397,21 @@ class AdminRepository:
             await session.refresh(target)
             return target
 
-    async def set_standalone_targets_approval(self, approved: bool) -> tuple[int, int]:
+    async def set_standalone_targets_approval(
+        self, approved: bool, *, filter_name: str = "all",
+    ) -> tuple[int, int]:
         """Enable or disable every standalone chat without releasing quarantine."""
 
         async with self._session_factory() as session:
+            await session.execute(
+                update(Target).where(Target.is_standalone.is_(True))
+                .values(is_standalone=Target.is_standalone)
+                .execution_options(synchronize_session=False)
+            )
             targets = list(
                 await session.scalars(
-                    select(Target).where(Target.is_standalone.is_(True)).order_by(Target.id)
+                    select(Target).where(*self._standalone_target_conditions(filter_name))
+                    .order_by(Target.id)
                 )
             )
             changed = 0
@@ -2309,7 +2546,11 @@ class AdminRepository:
     async def find_target_by_chat_ref(self, chat_ref: str) -> Target | None:
         """Return the canonical chat entry when it is already known."""
         async with self._session_factory() as session:
-            return await session.scalar(select(Target).where(Target.chat_ref == chat_ref))
+            condition = (
+                func.lower(Target.chat_ref) == chat_ref.lower() if chat_ref.startswith("@")
+                else Target.chat_ref == chat_ref
+            )
+            return await session.scalar(select(Target).where(condition))
 
     async def target_timings(self, target_id: int) -> list[TargetTimingView]:
         async with self._session_factory() as session:
@@ -3343,7 +3584,7 @@ class AdminRepository:
         except ContentError as exc:
             raise ConflictError(str(exc)) from exc
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             if campaign.mode != CampaignMode.BROADCAST:
@@ -3420,7 +3661,7 @@ class AdminRepository:
         media: StoredMedia | None = None,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             if campaign.mode != CampaignMode.BROADCAST:
@@ -3456,7 +3697,7 @@ class AdminRepository:
         contact: StoredContact,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             if campaign.mode != CampaignMode.BROADCAST:
@@ -3496,7 +3737,7 @@ class AdminRepository:
         contact: StoredContact,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3539,7 +3780,7 @@ class AdminRepository:
         media: StoredMedia,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3587,7 +3828,7 @@ class AdminRepository:
     ) -> BroadcastContentVariant:
         normalized_name = name.strip()
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3628,7 +3869,7 @@ class AdminRepository:
         html_text: str | None,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3673,7 +3914,7 @@ class AdminRepository:
         media_index: int,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3683,6 +3924,11 @@ class AdminRepository:
                 raise NotFoundError("медиафайл не найден")
             media_items = list(current.media)
             removed = media_items.pop(media_index)
+            if not media_items and not current.text and current.contact is None:
+                raise ConflictError(
+                    "нельзя удалить последнее вложение у поста без текста; "
+                    "сначала добавьте текст или удалите весь вариант"
+                )
             updated = BroadcastContentVariant(
                 variant_id=current.variant_id,
                 name=current.name,
@@ -3712,7 +3958,7 @@ class AdminRepository:
         variant_id: str,
     ) -> BroadcastContentVariant:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3749,7 +3995,7 @@ class AdminRepository:
         variant_id: str,
     ) -> int:
         async with self._session_factory() as session:
-            campaign = await session.get(Campaign, campaign_id)
+            campaign = await self.lock_campaign(session, campaign_id)
             if campaign is None:
                 raise NotFoundError("рассылка не найдена")
             variants = self._content_variants(campaign)
@@ -3757,7 +4003,10 @@ class AdminRepository:
                 raise ConflictError("нельзя удалить единственный вариант")
             index = self._variant_index(variants, variant_id)
             removed = variants.pop(index)
-            campaign.content_variants_json = serialize_content_variants(variants)
+            try:
+                campaign.content_variants_json = serialize_content_variants(variants)
+            except ContentError as exc:
+                raise ConflictError(str(exc)) from exc
             self._sync_primary_content(campaign, variants[0])
             add_audit_event(
                 session,
@@ -4089,6 +4338,30 @@ class AdminRepository:
             (CampaignRun.launch_key.is_(None), 1),
             else_=0,
         )
+        visible_launches = (
+            select(
+                CampaignRun.campaign_id.label("campaign_id"),
+                launch_key.label("launch_key"),
+                legacy_namespace.label("legacy_namespace"),
+            )
+            .join(Campaign, Campaign.id == CampaignRun.campaign_id)
+            .where(
+                CampaignRun.archived_at.is_not(None)
+                if archived
+                else CampaignRun.archived_at.is_(None)
+            )
+            .group_by(legacy_namespace, launch_key, CampaignRun.campaign_id)
+            .order_by(func.min(CampaignRun.created_at).desc(), func.min(CampaignRun.id).desc())
+            .offset(normalized_page * page_size)
+            .limit(page_size)
+            .subquery()
+        )
+        visible_membership = and_(
+            CampaignRun.campaign_id == visible_launches.c.campaign_id,
+            launch_key == visible_launches.c.launch_key,
+            legacy_namespace == visible_launches.c.legacy_namespace,
+        )
+        visible_run_ids = select(CampaignRun.id).join(visible_launches, visible_membership)
         configured_account_count = (
             select(func.count(CampaignAccount.id))
             .where(CampaignAccount.campaign_id == Campaign.id)
@@ -4103,6 +4376,7 @@ class AdminRepository:
             .where(
                 AuditEvent.entity_type == "campaign_run",
                 AuditEvent.event_type == "run.sender_failed_over",
+                AuditEvent.entity_id.in_(visible_run_ids),
             )
             .group_by(AuditEvent.entity_id)
             .subquery()
@@ -4121,6 +4395,7 @@ class AdminRepository:
                     ),
                 ),
                 ActionLog.external_message_id.is_not(None),
+                ActionLog.run_id.in_(visible_run_ids),
             )
             .group_by(ActionLog.run_id)
             .subquery()
@@ -4199,6 +4474,7 @@ class AdminRepository:
                 ),
             )
             .join(Campaign, Campaign.id == CampaignRun.campaign_id)
+            .join(visible_launches, visible_membership)
             .outerjoin(
                 failover_counts,
                 failover_counts.c.run_id == cast(CampaignRun.id, String),
@@ -4242,8 +4518,6 @@ class AdminRepository:
                         func.min(CampaignRun.created_at).desc(),
                         func.min(CampaignRun.id).desc(),
                     )
-                    .offset(normalized_page * page_size)
-                    .limit(page_size)
                 )
             ).all()
             return Page(

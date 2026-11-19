@@ -67,6 +67,7 @@ class StoryViewResult:
     viewed_story_ids: tuple[int, ...] = ()
     reacted_story_id: int | None = None
     error: GatewayError | None = None
+    result_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,9 @@ class DirectServiceActionResult:
     is_premium: bool | None = None
     access_hash: int | None = None
     verification_error: GatewayError | None = None
+    previous_auto_delete_seconds: int | None = None
+    confirmed_auto_delete_seconds: int | None = None
+    setting_checked_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +148,7 @@ class TargetReadiness:
     # It lets the control panel use Telegram's name instead of an operator
     # alias without requiring a second input step during target creation.
     telegram_title: str | None = None
+    telegram_chat_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +283,7 @@ class MessageGateway(Protocol):
         media_path: str | None = None,
         media_kind: str | None = None,
         media_name: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> DirectMessageDelivery: ...
 
     async def check_direct_recipient(
@@ -512,6 +518,7 @@ class ParticipantReactionGateway(Protocol):
         after_message_id: int,
         limit: int,
         bootstrap: bool = False,
+        backfill_count: int = 0,
     ) -> ParticipantMessageScan: ...
 
 
@@ -821,8 +828,9 @@ class DryRunGateway:
         after_message_id: int,
         limit: int,
         bootstrap: bool = False,
+        backfill_count: int = 0,
     ) -> ParticipantMessageScan:
-        del after_message_id, limit, bootstrap
+        del after_message_id, limit, bootstrap, backfill_count
         if account.id is None or target.id is None:
             raise PermanentGatewayError("dry-run context is missing persisted identifiers")
         return ParticipantMessageScan(messages=())
@@ -907,6 +915,7 @@ class DryRunGateway:
         media_path: str | None = None,
         media_kind: str | None = None,
         media_name: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> DirectMessageDelivery:
         del idempotency_key, media_name
         if account.id is None or recipient.telegram_user_id <= 0:
@@ -941,6 +950,8 @@ class DryRunGateway:
                 "message text has an invalid length",
                 code="content_invalid",
             )
+        if before_send is not None:
+            await before_send()
         async with self._lock:
             self._next_message_id += 1
             return DirectMessageDelivery(
@@ -990,7 +1001,7 @@ class DryRunGateway:
         del account
         from proxima_traffic.story_content import normalize_story_reactions
 
-        choices = normalize_story_reactions(reaction_emoji)
+        choices = normalize_story_reactions(reaction_emoji) if send_reaction else "🔥"
         emoji = "🔥" if choices == "random" else choices.split(",")[0]
         ids = tuple(i for i in (1, 2) if i not in excluded_story_ids)[:max_stories]
         return StoryViewResult(

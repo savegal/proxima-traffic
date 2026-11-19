@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -108,6 +109,15 @@ async def test_entire_bulk_input_is_validated_before_writing(app, direct_service
         await direct_service.add_blacklist_entries_bulk(ids, usernames=("@bad-name",))
     async with app.state.database.session_factory() as session:
         assert await session.get(MentionBlacklistEntry, ids[0]) is None
+
+
+async def test_overlapping_stop_list_writes_report_only_actual_inserts(direct_service) -> None:
+    results = await asyncio.gather(
+        direct_service.add_blacklist_entries((42,), usernames=("@same_name", "@first_name")),
+        direct_service.add_blacklist_entries((42,), usernames=("@same_name", "@second_name")),
+    )
+    assert sorted(result.added for result in results) == [1, 3]
+    assert sorted(result.already_present for result in results) == [0, 2]
 
 
 async def test_username_blocks_future_subscribers_and_preserves_id_only_audience(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import and_, case, delete, func, literal, or_, select, update
+from sqlalchemy import and_, case, delete, func, literal, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,9 +37,12 @@ from proxima_traffic.db import is_transient_sqlite_lock
 from proxima_traffic.direct_actions import (
     AUTO_DELETE_PERIODS,
     DIRECT_SERVICE_ACTIONS,
+    SPAMBOT_RESTRICTED_STATUSES,
+    direct_sender_unavailable_reason,
     service_action_delay_seconds,
+    service_sender_unavailable_reason,
 )
-from proxima_traffic.failure_policy import ACCOUNT_WIDE_CODES, failure_code
+from proxima_traffic.failure_policy import ACCOUNT_WIDE_CODES, failure_code, failure_label
 from proxima_traffic.gateways import (
     DirectMessageDelivery,
     DirectRecipient,
@@ -61,9 +65,14 @@ from proxima_traffic.models import (
     ProxyAssignment,
     ProxyEndpoint,
     ProxyStatus,
+    StoryTaggingCampaign,
+    StoryViewerCampaign,
+    StoryViewerTask,
+    StoryViewerTaskStatus,
     Subscriber,
     SubscriberAccountPeer,
     SubscriberInviteCampaign,
+    SubscriberInviteLaunch,
     SubscriberInviteTask,
     SubscriberList,
     SubscriberListMember,
@@ -230,6 +239,7 @@ class DirectBlacklistAddResult:
     already_present: int
     cancelled_tasks: int
     cancelled_invite_tasks: int = 0
+    cancelled_story_viewer_tasks: int = 0
     affected_invite_launch_ids: tuple[int, ...] = ()
 
 
@@ -266,6 +276,7 @@ class DirectCampaignView:
     recent_count: int
     reserved_count: int
     username_count: int
+    proxy_required: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +321,10 @@ class DirectSenderState:
     cooldown_reason: str | None = None
     spambot_status: str | None = None
     spambot_checked_at: datetime | None = None
+    queued: int = 0
+    running: int = 0
+    failed: int = 0
+    skipped: int = 0
 
 
 class DirectMessageService:
@@ -371,6 +386,7 @@ class DirectMessageService:
         added_members = 0
         now = utc_now()
         list_id: int | None = None
+        affected_list_ids: set[int] = set()
         last_progress_at = monotonic()
 
         async def report_progress() -> None:
@@ -410,7 +426,7 @@ class DirectMessageService:
                 list_id = int(subscriber_list.id)
 
                 batch: list[SubscriberRecord] = []
-                affected_list_ids: set[int] = {list_id}
+                affected_list_ids.add(list_id)
                 imported_batches = 0
                 for record in iter_subscriber_records(
                     path, stats=stats, progress_interval_lines=5_000
@@ -494,9 +510,9 @@ class DirectMessageService:
                     invalid=stats.invalid,
                     issues=tuple(stats.issues),
                 )
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             if list_id is not None:
-                await self._mark_import_failed(list_id, exc)
+                await self._mark_import_failed(list_id, exc, affected_list_ids=affected_list_ids)
             raise
 
     async def get_primary_subscriber_list(self) -> SubscriberList:
@@ -786,15 +802,18 @@ class DirectMessageService:
                 ) = counts
         return counts_by_list
 
-    async def _mark_import_failed(self, list_id: int, exc: BaseException) -> None:
+    async def _mark_import_failed(
+        self, list_id: int, exc: BaseException, *, affected_list_ids: set[int] | None = None,
+    ) -> None:
         try:
             async with self._session_factory() as session:
                 subscriber_list = await session.get(SubscriberList, list_id)
                 if subscriber_list is None:
                     return
-                counts = (await self._refresh_list_counts(session, {list_id})).get(
-                    list_id, (0, 0, 0, 0)
+                counts_by_list = await self._refresh_list_counts(
+                    session, {list_id} | (affected_list_ids or set()),
                 )
+                counts = counts_by_list.get(list_id, (0, 0, 0, 0))
                 (
                     subscriber_list.member_count,
                     subscriber_list.premium_count,
@@ -805,7 +824,9 @@ class DirectMessageService:
                     SubscriberListStatus.READY if counts[0] else SubscriberListStatus.FAILED
                 )
                 subscriber_list.last_error = (
-                    str(exc)[:500]
+                    "Импорт прерван. Уже сохранённые записи доступны; файл можно загрузить снова."
+                    if isinstance(exc, asyncio.CancelledError)
+                    else str(exc)[:500]
                     if isinstance(exc, SubscriberImportError)
                     else "Не удалось обработать файл. Проверьте формат и повторите импорт."
                 )
@@ -1072,23 +1093,10 @@ class DirectMessageService:
             raise ConflictError("за один раз можно добавить не больше 500 записей")
         now = utc_now()
         normalized_source = " ".join(source.split()).strip()[:100] or "manual"
+        added = 0
         async with self._session_factory() as session:
-            existing = set(
-                await session.scalars(
-                    select(MentionBlacklistEntry.telegram_user_id).where(
-                        MentionBlacklistEntry.telegram_user_id.in_(values)
-                    )
-                )
-            )
-            existing_names = set(
-                await session.scalars(
-                    select(MentionBlacklistUsernameEntry.username).where(
-                        MentionBlacklistUsernameEntry.username.in_(names)
-                    )
-                )
-            )
             if values:
-                await session.execute(
+                inserted = await session.scalars(
                     sqlite_insert(MentionBlacklistEntry)
                     .values(
                         [
@@ -1101,9 +1109,11 @@ class DirectMessageService:
                         ]
                     )
                     .on_conflict_do_nothing(index_elements=[MentionBlacklistEntry.telegram_user_id])
+                    .returning(MentionBlacklistEntry.telegram_user_id)
                 )
+                added += len(inserted.all())
             if names:
-                await session.execute(
+                inserted_names = await session.scalars(
                     sqlite_insert(MentionBlacklistUsernameEntry)
                     .values(
                         [
@@ -1112,62 +1122,118 @@ class DirectMessageService:
                         ]
                     )
                     .on_conflict_do_nothing(index_elements=[MentionBlacklistUsernameEntry.username])
+                    .returning(MentionBlacklistUsernameEntry.username)
                 )
-            subscriber_ids = select(Subscriber.id).where(
-                or_(
-                    Subscriber.telegram_user_id.in_(values),
-                    func.lower(Subscriber.username).in_(names),
-                )
-            )
+                added += len(inserted_names.all())
+            match_conditions = []
+            if values:
+                match_conditions.append(Subscriber.telegram_user_id.in_(values))
+            if names:
+                match_conditions.append(func.lower(Subscriber.username).in_(names))
             affected_rows: list[tuple[int, int]] = []
             affected_invite_rows: list[tuple[int, int]] = []
-            if requested:
-                affected_rows = [
-                    (int(row.launch_id), int(row.subscriber_id))
-                    for row in (
-                        await session.execute(
-                            update(DirectMessageTask)
-                            .where(
-                                DirectMessageTask.subscriber_id.in_(subscriber_ids),
-                                DirectMessageTask.status == DirectMessageTaskStatus.QUEUED,
-                            )
-                            .values(
-                                status=DirectMessageTaskStatus.SKIPPED,
-                                error_code="recipient_blacklisted",
-                                error="получатель добавлен в глобальный стоп-лист",
-                                finished_at=now,
-                                updated_at=now,
-                            )
-                            .returning(
-                                DirectMessageTask.launch_id,
-                                DirectMessageTask.subscriber_id,
-                            )
+            cancelled_story_viewer_tasks = 0
+            if match_conditions:
+                subscriber_match = or_(*match_conditions)
+                # Drive from the tiny QUEUED task sets joined to Subscriber PK
+                # rather than scanning all 1.96M subscribers with lower(username).
+                queued_direct_task_ids = [
+                    int(value)
+                    for value in await session.scalars(
+                        select(DirectMessageTask.id)
+                        .join(Subscriber, Subscriber.id == DirectMessageTask.subscriber_id)
+                        .where(
+                            DirectMessageTask.status == DirectMessageTaskStatus.QUEUED,
+                            subscriber_match,
                         )
-                    ).all()
+                    )
                 ]
-                affected_invite_rows = [
-                    (int(row.launch_id), int(row.subscriber_id))
-                    for row in (
-                        await session.execute(
-                            update(SubscriberInviteTask)
-                            .where(
-                                SubscriberInviteTask.subscriber_id.in_(subscriber_ids),
-                                SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+                for batch in _parameter_batches(queued_direct_task_ids):
+                    affected_rows.extend(
+                        (int(row.launch_id), int(row.subscriber_id))
+                        for row in (
+                            await session.execute(
+                                update(DirectMessageTask)
+                                .where(
+                                    DirectMessageTask.id.in_(batch),
+                                    DirectMessageTask.status == DirectMessageTaskStatus.QUEUED,
+                                )
+                                .values(
+                                    status=DirectMessageTaskStatus.SKIPPED,
+                                    error_code="recipient_blacklisted",
+                                    error="получатель добавлен в глобальный стоп-лист",
+                                    finished_at=now,
+                                    updated_at=now,
+                                )
+                                .returning(
+                                    DirectMessageTask.launch_id,
+                                    DirectMessageTask.subscriber_id,
+                                )
                             )
-                            .values(
-                                status=DirectMessageTaskStatus.SKIPPED,
-                                error_code="recipient_blacklisted",
-                                error="получатель добавлен в глобальный стоп-лист",
-                                finished_at=now,
-                                updated_at=now,
-                            )
-                            .returning(
-                                SubscriberInviteTask.launch_id,
-                                SubscriberInviteTask.subscriber_id,
-                            )
+                        ).all()
+                    )
+                queued_invite_task_ids = [
+                    int(value)
+                    for value in await session.scalars(
+                        select(SubscriberInviteTask.id)
+                        .join(Subscriber, Subscriber.id == SubscriberInviteTask.subscriber_id)
+                        .where(
+                            SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+                            subscriber_match,
                         )
-                    ).all()
+                    )
                 ]
+                for batch in _parameter_batches(queued_invite_task_ids):
+                    affected_invite_rows.extend(
+                        (int(row.launch_id), int(row.subscriber_id))
+                        for row in (
+                            await session.execute(
+                                update(SubscriberInviteTask)
+                                .where(
+                                    SubscriberInviteTask.id.in_(batch),
+                                    SubscriberInviteTask.status == DirectMessageTaskStatus.QUEUED,
+                                )
+                                .values(
+                                    status=DirectMessageTaskStatus.SKIPPED,
+                                    error_code="recipient_blacklisted",
+                                    error="получатель добавлен в глобальный стоп-лист",
+                                    finished_at=now,
+                                    updated_at=now,
+                                )
+                                .returning(
+                                    SubscriberInviteTask.launch_id,
+                                    SubscriberInviteTask.subscriber_id,
+                                )
+                            )
+                        ).all()
+                    )
+                queued_story_viewer_task_ids = [
+                    int(value)
+                    for value in await session.scalars(
+                        select(StoryViewerTask.id)
+                        .join(Subscriber, Subscriber.id == StoryViewerTask.subscriber_id)
+                        .where(
+                            StoryViewerTask.status == StoryViewerTaskStatus.QUEUED,
+                            subscriber_match,
+                        )
+                    )
+                ]
+                for batch in _parameter_batches(queued_story_viewer_task_ids):
+                    updated_story_viewer = await session.execute(
+                        update(StoryViewerTask)
+                        .where(
+                            StoryViewerTask.id.in_(batch),
+                            StoryViewerTask.status == StoryViewerTaskStatus.QUEUED,
+                        )
+                        .values(
+                            status=StoryViewerTaskStatus.SKIPPED,
+                            error_code="recipient_blacklisted",
+                            error="получатель добавлен в глобальный стоп-лист",
+                            finished_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    cancelled_story_viewer_tasks += int(updated_story_viewer.rowcount or 0)
                 if affected_rows:
                     affected_subscriber_ids = {row[1] for row in affected_rows}
                     affected_launch_ids = {row[0] for row in affected_rows}
@@ -1207,10 +1273,13 @@ class DirectMessageService:
             await self._refresh_launch(launch_id)
         return DirectBlacklistAddResult(
             requested=requested,
-            added=requested - len(existing) - len(existing_names),
-            already_present=len(existing) + len(existing_names),
-            cancelled_tasks=len(affected_rows) + len(affected_invite_rows),
+            added=added,
+            already_present=requested - added,
+            cancelled_tasks=(
+                len(affected_rows) + len(affected_invite_rows) + cancelled_story_viewer_tasks
+            ),
             cancelled_invite_tasks=len(affected_invite_rows),
+            cancelled_story_viewer_tasks=cancelled_story_viewer_tasks,
             affected_invite_launch_ids=tuple(sorted({row[0] for row in affected_invite_rows})),
         )
 
@@ -1246,6 +1315,7 @@ class DirectMessageService:
             already_present=sum(item.already_present for item in parts),
             cancelled_tasks=sum(item.cancelled_tasks for item in parts),
             cancelled_invite_tasks=sum(item.cancelled_invite_tasks for item in parts),
+            cancelled_story_viewer_tasks=sum(item.cancelled_story_viewer_tasks for item in parts),
             affected_invite_launch_ids=tuple(
                 sorted(
                     {launch_id for item in parts for launch_id in item.affected_invite_launch_ids}
@@ -1305,6 +1375,7 @@ class DirectMessageService:
 
     async def delete_subscriber_list(self, list_id: int) -> None:
         async with self._session_factory() as session:
+            await session.execute(text("BEGIN IMMEDIATE"))
             item = await session.get(SubscriberList, list_id)
             if item is None:
                 raise NotFoundError("база подписчиков не найдена")
@@ -1322,6 +1393,18 @@ class DirectMessageService:
             )
             if campaign_count:
                 raise ConflictError("база используется сохранёнными ЛС-рассылками")
+            dependencies = (
+                DirectLaunch, SubscriberInviteCampaign, SubscriberInviteLaunch,
+                StoryTaggingCampaign, StoryViewerCampaign,
+            )
+            if await session.scalar(select(or_(*(
+                select(model.id).where(model.subscriber_list_id == list_id).exists()
+                for model in dependencies
+            )))):
+                raise ConflictError(
+                    "база используется приглашениями, кампаниями историй или историей запусков; "
+                    "удаление заблокировано для сохранения связанных данных"
+                )
             await session.delete(item)
             await session.flush()
             await session.execute(
@@ -1330,6 +1413,34 @@ class DirectMessageService:
                 )
             )
             await session.commit()
+
+    async def validate_sender_accounts(
+        self,
+        account_ids: Sequence[int],
+        *,
+        operation_kind: str = "message",
+    ) -> None:
+        unique_account_ids = tuple(dict.fromkeys(int(value) for value in account_ids if value > 0))
+        if not unique_account_ids:
+            raise ConflictError("выберите хотя бы один аккаунт-отправитель")
+        async with self._session_factory() as session:
+            accounts = list(
+                await session.scalars(select(Account).where(Account.id.in_(unique_account_ids)))
+            )
+            if len(accounts) != len(unique_account_ids):
+                raise ConflictError("один из выбранных аккаунтов не найден")
+            for account in accounts:
+                CampaignRunner._validate_sender(
+                    account,
+                    require_live_session=not self._settings.dry_run,
+                )
+                reason = direct_sender_unavailable_reason(
+                    account, operation_kind, live=not self._settings.dry_run
+                )
+                if reason is not None:
+                    raise ConflictError(
+                        f"аккаунт «{account.label}» не подходит: {failure_label(reason)}"
+                    )
 
     async def create_campaign(
         self,
@@ -1413,13 +1524,12 @@ class DirectMessageService:
                     account,
                     require_live_session=not self._settings.dry_run,
                 )
-                if (
-                    operation_kind == "protect_content"
-                    and not self._settings.dry_run
-                    and account.is_premium is False
-                ):
+                reason = direct_sender_unavailable_reason(
+                    account, operation_kind, live=not self._settings.dry_run
+                )
+                if reason is not None:
                     raise ConflictError(
-                        f"для запрета копирования нужен Premium у аккаунта «{account.label}»"
+                        f"аккаунт «{account.label}» не подходит: {failure_label(reason)}"
                     )
             campaign = DirectCampaign(
                 name=normalized_name,
@@ -1447,6 +1557,18 @@ class DirectMessageService:
                     for account_id in unique_account_ids
                 ]
             )
+            if service_action:
+                session.add(AuditEvent(
+                    actor=self._worker_id, event_type="direct_service_campaign_created",
+                    entity_type="direct_campaign", entity_id=str(campaign.id),
+                    details_json=json.dumps({
+                        "operation_kind": operation_kind,
+                        "auto_delete_seconds": auto_delete_seconds,
+                        "account_ids": unique_account_ids, "segment": segment.value,
+                        "recipient_limit": recipient_limit,
+                        "contact_cooldown_days": contact_cooldown_days,
+                    }),
+                ))
             await session.commit()
             await session.refresh(campaign)
             return campaign
@@ -1455,16 +1577,56 @@ class DirectMessageService:
         page = max(0, page)
         page_size = max(1, min(50, page_size))
         async with self._session_factory() as session:
-            total = int(await session.scalar(select(func.count(DirectCampaign.id))) or 0)
+            total = int(
+                await session.scalar(
+                    select(func.count(DirectCampaign.id)).where(DirectCampaign.enabled.is_(True))
+                )
+                or 0
+            )
             items = list(
                 await session.scalars(
                     select(DirectCampaign)
+                    .where(DirectCampaign.enabled.is_(True))
                     .order_by(DirectCampaign.created_at.desc(), DirectCampaign.id.desc())
                     .offset(page * page_size)
                     .limit(page_size)
                 )
             )
             return items, total
+
+    async def delete_campaign(self, campaign_id: int) -> str:
+        """Delete an unused campaign or archive one that has historical launches."""
+        async with self._session_factory() as session:
+            campaign = await session.get(DirectCampaign, campaign_id)
+            if campaign is None:
+                raise NotFoundError("ЛС-рассылка не найдена")
+            active_launch = await session.scalar(
+                select(DirectLaunch.id)
+                .where(
+                    DirectLaunch.campaign_id == campaign_id,
+                    DirectLaunch.status.in_(
+                        (DirectLaunchStatus.QUEUED, DirectLaunchStatus.RUNNING)
+                    ),
+                )
+                .limit(1)
+            )
+            if active_launch is not None:
+                raise ConflictError(
+                    f"сначала остановите активный запуск #{active_launch} этой задачи"
+                )
+            has_launches = await session.scalar(
+                select(DirectLaunch.id)
+                .where(DirectLaunch.campaign_id == campaign_id)
+                .limit(1)
+            )
+            if has_launches is not None:
+                campaign.enabled = False
+                campaign.updated_at = utc_now()
+                await session.commit()
+                return "archived"
+            await session.delete(campaign)
+            await session.commit()
+            return "deleted"
 
     async def get_campaign_view(self, campaign_id: int) -> DirectCampaignView:
         async with self._session_factory() as session:
@@ -1507,6 +1669,7 @@ class DirectMessageService:
                 recent_count=recent,
                 reserved_count=reserved,
                 username_count=usernames,
+                proxy_required=self._settings.account_require_proxy,
             )
 
     @staticmethod
@@ -1517,13 +1680,132 @@ class DirectMessageService:
             return Subscriber.is_premium.is_(False)
         return Subscriber.id.is_not(None)
 
+    async def _recent_and_reserved_counts(
+        self,
+        session: AsyncSession,
+        campaign: DirectCampaign,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[int, int, int]:
+        """Compute exact (recent, reserved, recent_or_reserved) using indexed active sets."""
+        current_now = now or utc_now()
+        cooldown_before = current_now - timedelta(days=campaign.contact_cooldown_days)
+        uncertain_delivery_before = current_now - timedelta(
+            days=max(1, campaign.contact_cooldown_days)
+        )
+        candidate_ids: set[int] = set(
+            int(value)
+            for value in await session.scalars(
+                select(Subscriber.id).where(Subscriber.reserved_direct_launch_id.is_not(None))
+            )
+        )
+        if campaign.contact_cooldown_days > 0:
+            candidate_ids.update(
+                int(value)
+                for value in await session.scalars(
+                    select(Subscriber.id).where(
+                        Subscriber.last_contacted_at.is_not(None),
+                        Subscriber.last_contacted_at > cooldown_before,
+                    )
+                )
+            )
+        candidate_ids.update(
+            int(value)
+            for value in await session.scalars(
+                select(Subscriber.id).where(
+                    Subscriber.last_delivery_uncertain_at.is_not(None),
+                    Subscriber.last_delivery_uncertain_at > uncertain_delivery_before,
+                )
+            )
+        )
+        if not candidate_ids:
+            return (0, 0, 0)
+        base = [
+            SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id,
+            Subscriber.do_not_contact.is_(False),
+            Subscriber.direct_quarantine_code.is_(None),
+            self._segment_condition(campaign.segment),
+            ~subscriber_blacklisted_condition(),
+        ]
+        if campaign.operation_kind in DIRECT_SERVICE_ACTIONS:
+            base.extend((Subscriber.username.is_not(None), Subscriber.username != ""))
+        recent_contact_condition = (
+            Subscriber.last_contacted_at.is_not(None)
+            & (Subscriber.last_contacted_at > cooldown_before)
+            if campaign.contact_cooldown_days > 0
+            else Subscriber.id.is_(None)
+        )
+        uncertain_delivery_condition = Subscriber.last_delivery_uncertain_at.is_not(None) & (
+            Subscriber.last_delivery_uncertain_at > uncertain_delivery_before
+        )
+        recent_condition = or_(recent_contact_condition, uncertain_delivery_condition)
+        reserved_condition = Subscriber.reserved_direct_launch_id.is_not(None)
+        if len(candidate_ids) <= 20_000:
+            recent = 0
+            reserved = 0
+            recent_or_reserved = 0
+            for batch in _parameter_batches(candidate_ids):
+                row = (
+                    await session.execute(
+                        select(
+                            func.sum(case((recent_condition, 1), else_=0)),
+                            func.sum(case((reserved_condition, 1), else_=0)),
+                            func.sum(case((or_(recent_condition, reserved_condition), 1), else_=0)),
+                        )
+                        .join(
+                            SubscriberListMember,
+                            SubscriberListMember.subscriber_id == Subscriber.id,
+                        )
+                        .where(Subscriber.id.in_(batch), *base)
+                    )
+                ).one()
+                recent += int(row[0] or 0)
+                reserved += int(row[1] or 0)
+                recent_or_reserved += int(row[2] or 0)
+            return (recent, reserved, recent_or_reserved)
+        row = (
+            await session.execute(
+                select(
+                    func.sum(case((recent_condition, 1), else_=0)),
+                    func.sum(case((reserved_condition, 1), else_=0)),
+                    func.sum(case((or_(recent_condition, reserved_condition), 1), else_=0)),
+                )
+                .join(
+                    SubscriberListMember,
+                    SubscriberListMember.subscriber_id == Subscriber.id,
+                )
+                .where(*base, or_(recent_condition, reserved_condition))
+            )
+        ).one()
+        return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0))
+
     async def _eligibility_counts(
         self,
         session: AsyncSession,
         campaign: DirectCampaign,
     ) -> tuple[int, int, int, int]:
-        cooldown_before = utc_now() - timedelta(days=campaign.contact_cooldown_days)
-        uncertain_delivery_before = utc_now() - timedelta(
+        now = utc_now()
+        service_action = campaign.operation_kind in DIRECT_SERVICE_ACTIONS
+        list_count = int(
+            await session.scalar(
+                select(func.count())
+                .select_from(SubscriberListMember)
+                .where(SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id)
+            )
+            or 0
+        )
+        if list_count > 50_000:
+            fast = await self._eligibility_counts_fast(
+                session,
+                campaign,
+                list_count=list_count,
+                service_action=service_action,
+                now=now,
+            )
+            if fast is not None:
+                return fast
+        cooldown_before = now - timedelta(days=campaign.contact_cooldown_days)
+        uncertain_delivery_before = now - timedelta(
             days=max(1, campaign.contact_cooldown_days)
         )
         base = [
@@ -1533,7 +1815,7 @@ class DirectMessageService:
             self._segment_condition(campaign.segment),
             ~subscriber_blacklisted_condition(),
         ]
-        if campaign.operation_kind in DIRECT_SERVICE_ACTIONS:
+        if service_action:
             base.extend((Subscriber.username.is_not(None), Subscriber.username != ""))
         recent_contact_condition = (
             Subscriber.last_contacted_at.is_not(None)
@@ -1576,6 +1858,187 @@ class DirectMessageService:
             )
         ).one()
         return tuple(int(value or 0) for value in row)  # type: ignore[return-value]
+
+    async def _eligibility_counts_fast(
+        self,
+        session: AsyncSession,
+        campaign: DirectCampaign,
+        *,
+        list_count: int,
+        service_action: bool,
+        now: datetime,
+    ) -> tuple[int, int, int, int] | None:
+        """Exact eligibility counts for 1M+ bases using indexed exclusion subtraction."""
+        stats = await session.get(SubscriberStats, 1)
+        covers_all = stats is not None and int(stats.subscriber_count) == list_count
+        if not covers_all:
+            return None
+        excluded_ids: set[int] = set()
+        for raw_sql in (
+            "SELECT s.id FROM mention_blacklist_entries b "
+            "CROSS JOIN subscribers s ON s.telegram_user_id = b.telegram_user_id",
+            "SELECT s.id FROM mention_blacklist_usernames bu "
+            "CROSS JOIN subscribers s ON s.username = bu.username",
+            "SELECT id FROM subscribers WHERE is_premium IN (0, 1) AND do_not_contact = 1",
+            "SELECT id FROM subscribers WHERE is_premium IS NULL AND do_not_contact = 1",
+            "SELECT id FROM subscribers WHERE direct_quarantine_code IS NOT NULL",
+        ):
+            excluded_ids.update(int(value) for value in await session.scalars(text(raw_sql)))
+            if len(excluded_ids) > 50_000:
+                return None
+        segment_cond = self._segment_condition(campaign.segment)
+        if campaign.segment == SubscriberSegment.ALL:
+            segment_total = list_count
+            segment_nonempty_usernames = int(stats.username_count)
+            segment_any_usernames = segment_nonempty_usernames
+        elif campaign.segment == SubscriberSegment.PREMIUM:
+            segment_total = int(stats.premium_count)
+            segment_nonempty_usernames = int(
+                await session.scalar(
+                    select(func.count(Subscriber.id)).where(
+                        Subscriber.is_premium.is_(True),
+                        Subscriber.username.is_not(None),
+                        Subscriber.username != "",
+                    )
+                )
+                or 0
+            )
+            segment_any_usernames = segment_nonempty_usernames
+        else:
+            null_premium = int(
+                await session.scalar(
+                    select(func.count(Subscriber.id)).where(Subscriber.is_premium.is_(None))
+                )
+                or 0
+            )
+            segment_total = max(0, list_count - int(stats.premium_count) - null_premium)
+            prem_usernames = int(
+                await session.scalar(
+                    select(func.count(Subscriber.id)).where(
+                        Subscriber.is_premium.is_(True),
+                        Subscriber.username.is_not(None),
+                        Subscriber.username != "",
+                    )
+                )
+                or 0
+            )
+            null_usernames = (
+                int(
+                    await session.scalar(
+                        select(func.count(Subscriber.id)).where(
+                            Subscriber.is_premium.is_(None),
+                            Subscriber.username.is_not(None),
+                            Subscriber.username != "",
+                        )
+                    )
+                    or 0
+                )
+                if null_premium > 0
+                else 0
+            )
+            segment_nonempty_usernames = max(
+                0, int(stats.username_count) - prem_usernames - null_usernames
+            )
+            segment_any_usernames = segment_nonempty_usernames
+        excluded_base = 0
+        excluded_usernames = 0
+        excl_conditions = [
+            SubscriberListMember.subscriber_list_id == campaign.subscriber_list_id,
+            segment_cond,
+        ]
+        if service_action:
+            excl_conditions.extend((Subscriber.username.is_not(None), Subscriber.username != ""))
+        for batch in _parameter_batches(excluded_ids):
+            row = (
+                await session.execute(
+                    select(
+                        func.count(Subscriber.id),
+                        func.sum(case((Subscriber.username.is_not(None), 1), else_=0)),
+                    )
+                    .join(
+                        SubscriberListMember,
+                        SubscriberListMember.subscriber_id == Subscriber.id,
+                    )
+                    .where(Subscriber.id.in_(batch), *excl_conditions)
+                )
+            ).one()
+            excluded_base += int(row[0] or 0)
+            excluded_usernames += int(row[1] or 0)
+        base_total = max(
+            0,
+            (segment_nonempty_usernames if service_action else segment_total) - excluded_base,
+        )
+        usernames = (
+            base_total
+            if service_action
+            else max(0, segment_any_usernames - excluded_usernames)
+        )
+        recent, reserved, recent_or_reserved = await self._recent_and_reserved_counts(
+            session, campaign, now=now
+        )
+        eligible = max(0, base_total - recent_or_reserved)
+        return (eligible, recent, reserved, usernames)
+
+    @staticmethod
+    async def _select_candidate_batch(
+        session: AsyncSession,
+        *,
+        conditions: list[object],
+        limit: int,
+        service_action: bool,
+    ) -> list[int]:
+        """Select candidates in exact priority order without full-table temp B-trees."""
+        if limit <= 0:
+            return []
+        selected: list[int] = []
+        seen: set[int] = set()
+        has_username = and_(Subscriber.username.is_not(None), Subscriber.username != "")
+        no_username = or_(Subscriber.username.is_(None), Subscriber.username == "")
+        phases: list[tuple[tuple[object, ...], tuple[object, ...]]] = [
+            (
+                (has_username, Subscriber.last_contacted_at.is_(None)),
+                (SubscriberListMember.subscriber_id.asc(),),
+            ),
+            (
+                (has_username, Subscriber.last_contacted_at.is_not(None)),
+                (Subscriber.last_contacted_at.asc(), Subscriber.id.asc()),
+            ),
+        ]
+        if not service_action:
+            phases.extend(
+                (
+                    (
+                        (no_username, Subscriber.last_contacted_at.is_(None)),
+                        (SubscriberListMember.subscriber_id.asc(),),
+                    ),
+                    (
+                        (no_username, Subscriber.last_contacted_at.is_not(None)),
+                        (Subscriber.last_contacted_at.asc(), Subscriber.id.asc()),
+                    ),
+                )
+            )
+        for extra_filters, order_clauses in phases:
+            remaining = limit - len(selected)
+            if remaining <= 0:
+                break
+            rows = list(
+                await session.scalars(
+                    select(Subscriber.id)
+                    .join(
+                        SubscriberListMember,
+                        SubscriberListMember.subscriber_id == Subscriber.id,
+                    )
+                    .where(*conditions, *extra_filters)
+                    .order_by(*order_clauses)
+                    .limit(remaining)
+                )
+            )
+            for value in rows:
+                subscriber_id = int(value)
+                if subscriber_id not in seen:
+                    seen.add(subscriber_id)
+                    selected.append(subscriber_id)
+        return selected
 
     async def launch_campaign(
         self,
@@ -1630,6 +2093,10 @@ class DirectMessageService:
             campaign = await session.get(DirectCampaign, campaign_id)
             if campaign is None or not campaign.enabled:
                 raise ConflictError("ЛС-рассылка недоступна")
+            if campaign.operation_kind == "auto_delete" and (
+                campaign.auto_delete_seconds not in AUTO_DELETE_PERIODS
+            ):
+                raise ConflictError("в задаче сохранён неподдерживаемый таймер автоудаления")
             subscriber_list = await session.get(SubscriberList, campaign.subscriber_list_id)
             if subscriber_list is None or subscriber_list.status != SubscriberListStatus.READY:
                 raise ConflictError("база подписчиков не готова")
@@ -1648,12 +2115,15 @@ class DirectMessageService:
             accounts = list(
                 await session.scalars(select(Account).where(Account.id.in_(account_ids)))
             )
+            account_order = {account_id: index for index, account_id in enumerate(account_ids)}
+            accounts.sort(key=lambda account: account_order[int(account.id)])
             healthy_proxy_account_ids = await self._healthy_proxy_account_ids(
                 session,
                 account_ids,
             )
             ready_account_ids: list[int] = []
             missing_proxy_count = 0
+            restricted_account_count = 0
             for account in accounts:
                 try:
                     CampaignRunner._validate_sender(
@@ -1662,11 +2132,28 @@ class DirectMessageService:
                     )
                 except ConflictError:
                     continue
+                reason = direct_sender_unavailable_reason(
+                    account, campaign.operation_kind, live=not self._settings.dry_run
+                )
+                if reason is not None:
+                    if campaign.operation_kind in DIRECT_SERVICE_ACTIONS:
+                        raise ConflictError(
+                            f"выбранный аккаунт «{account.label}» недоступен для действия: "
+                            + failure_label(reason)
+                        )
+                    if reason == "account_restricted":
+                        restricted_account_count += 1
+                    continue
                 if int(account.id) not in healthy_proxy_account_ids:
                     missing_proxy_count += 1
                     continue
                 ready_account_ids.append(int(account.id))
             if not ready_account_ids:
+                if restricted_account_count and not missing_proxy_count:
+                    raise ConflictError(
+                        "нет готовых аккаунтов-отправителей: выбранные аккаунты "
+                        "ограничены по данным @SpamBot"
+                    )
                 if missing_proxy_count:
                     raise ConflictError(
                         "нет готовых аккаунтов-отправителей: обязательный прокси "
@@ -1710,15 +2197,14 @@ class DirectMessageService:
                         Subscriber.last_contacted_at <= cooldown_before,
                     )
                 )
-            _, recent, reserved, _ = await self._eligibility_counts(session, campaign)
-            if not await session.scalar(
-                select(Subscriber.id)
-                .join(
-                    SubscriberListMember,
-                    SubscriberListMember.subscriber_id == Subscriber.id,
-                )
-                .where(*conditions)
-                .limit(1)
+            recent, reserved, _ = await self._recent_and_reserved_counts(
+                session, campaign, now=now
+            )
+            if not await self._select_candidate_batch(
+                session,
+                conditions=conditions,
+                limit=1,
+                service_action=service_action,
             ):
                 raise ConflictError("в выбранном сегменте нет доступных получателей")
             launch = DirectLaunch(
@@ -1753,31 +2239,11 @@ class DirectMessageService:
             reservation_misses = 0
             while len(reserved_subscriber_ids) < campaign.recipient_limit:
                 remaining = campaign.recipient_limit - len(reserved_subscriber_ids)
-                candidate_batch = list(
-                    await session.scalars(
-                        select(Subscriber.id)
-                        .join(
-                            SubscriberListMember,
-                            SubscriberListMember.subscriber_id == Subscriber.id,
-                        )
-                        .where(*conditions)
-                        .order_by(
-                            case(
-                                (
-                                    and_(
-                                        Subscriber.username.is_not(None),
-                                        Subscriber.username != "",
-                                    ),
-                                    0,
-                                ),
-                                else_=1,
-                            ),
-                            case((Subscriber.last_contacted_at.is_(None), 0), else_=1),
-                            Subscriber.last_contacted_at,
-                            Subscriber.id,
-                        )
-                        .limit(min(IMPORT_BATCH_SIZE, remaining))
-                    )
+                candidate_batch = await self._select_candidate_batch(
+                    session,
+                    conditions=conditions,
+                    limit=min(IMPORT_BATCH_SIZE, remaining),
+                    service_action=service_action,
                 )
                 if not candidate_batch:
                     break
@@ -1794,7 +2260,12 @@ class DirectMessageService:
                     )
                 )
                 if claimed_batch:
-                    reserved_subscriber_ids.extend(int(value) for value in claimed_batch)
+                    # SQLite RETURNING follows storage order, not the audience's
+                    # last-contact ordering used above. Preserve that priority.
+                    claimed_ids = {int(value) for value in claimed_batch}
+                    reserved_subscriber_ids.extend(
+                        int(value) for value in candidate_batch if value in claimed_ids
+                    )
                     reservation_misses = 0
                 else:
                     reservation_misses += 1
@@ -1809,20 +2280,31 @@ class DirectMessageService:
             account_due = dict.fromkeys(ready_account_ids, now)
             max_attempts = min(
                 100,
-                max(
+                max(1, int(self._settings.worker_max_attempts)) if service_action else max(
                     int(self._settings.worker_max_attempts),
                     len(ready_account_ids) + 2,
                 ),
             )
             for offset in range(0, len(reserved_subscriber_ids), IMPORT_BATCH_SIZE):
                 task_rows = []
+                batch_ids = reserved_subscriber_ids[offset : offset + IMPORT_BATCH_SIZE]
+                previous_senders = (
+                    await self._previous_service_senders(
+                        session, batch_ids, ready_account_ids,
+                        operation_kind=campaign.operation_kind,
+                    )
+                    if service_action else {}
+                )
                 for index, subscriber_id in enumerate(
-                    reserved_subscriber_ids[offset : offset + IMPORT_BATCH_SIZE],
+                    batch_ids,
                     start=offset,
                 ):
                     wave = index // account_count
                     assigned_sender = ready_account_ids[index % account_count]
                     if service_action:
+                        # A private timer belongs to this account/user dialog. Keep
+                        # observed routes when the same sender is selected again.
+                        assigned_sender = previous_senders.get(subscriber_id, assigned_sender)
                         account_due[assigned_sender] += timedelta(
                             seconds=service_action_delay_seconds()
                         )
@@ -1844,9 +2326,50 @@ class DirectMessageService:
                         }
                     )
                 await session.execute(sqlite_insert(DirectMessageTask).values(task_rows))
+            if service_action:
+                session.add(AuditEvent(
+                    actor=self._worker_id, event_type="direct_service_launch_created",
+                    entity_type="direct_launch", entity_id=str(launch.id),
+                    details_json=json.dumps({
+                        "campaign_id": campaign.id, "operation_kind": campaign.operation_kind,
+                        "auto_delete_seconds": campaign.auto_delete_seconds,
+                        "account_ids": ready_account_ids, "total_tasks": launch.total_tasks,
+                        "simulated": launch.simulated_snapshot,
+                        "consent_confirmed_at": now.isoformat(),
+                    }),
+                ))
             await session.commit()
             await session.refresh(launch)
             return launch
+
+    async def _previous_service_senders(
+        self, session: AsyncSession, subscriber_ids: Sequence[int], account_ids: Sequence[int],
+        *, operation_kind: str,
+    ) -> dict[int, int]:
+        latest = (
+            select(func.max(DirectMessageTask.id).label("task_id"))
+            .join(DirectLaunch, DirectLaunch.id == DirectMessageTask.launch_id)
+            .where(
+                DirectMessageTask.subscriber_id.in_(subscriber_ids),
+                DirectMessageTask.sender_account_id.in_(account_ids),
+                DirectLaunch.operation_kind_snapshot == operation_kind,
+                DirectLaunch.simulated_snapshot.is_(self._settings.dry_run),
+                or_(
+                    DirectMessageTask.status == DirectMessageTaskStatus.SUCCEEDED,
+                    DirectMessageTask.error_code == "service_already_set",
+                    and_(
+                        DirectMessageTask.error_code.in_(DIRECT_UNCERTAIN_CODES),
+                        DirectMessageTask.send_started_at.is_not(None),
+                    ),
+                ),
+            )
+            .group_by(DirectMessageTask.subscriber_id)
+        )
+        rows = await session.execute(
+            select(DirectMessageTask.subscriber_id, DirectMessageTask.sender_account_id)
+            .where(DirectMessageTask.id.in_(latest))
+        )
+        return {int(subscriber_id): int(account_id) for subscriber_id, account_id in rows}
 
     async def list_recipients(
         self, *, launch_id: int | None = None, page: int = 0, query: str = "",
@@ -2045,6 +2568,23 @@ class DirectMessageService:
             ).all()
         )
         sender_states = []
+        sender_task_counts = {}
+        if launch.operation_kind_snapshot in DIRECT_SERVICE_ACTIONS:
+            sender_task_counts = {
+                (int(account_id), status): int(count)
+                for account_id, status, count in await session.execute(
+                    select(
+                        DirectMessageTask.sender_account_id,
+                        DirectMessageTask.status,
+                        func.count(DirectMessageTask.id),
+                    )
+                    .where(
+                        DirectMessageTask.launch_id == launch.id,
+                        DirectMessageTask.sender_account_id.is_not(None),
+                    )
+                    .group_by(DirectMessageTask.sender_account_id, DirectMessageTask.status)
+                )
+            }
         for account in await session.scalars(
             select(Account)
             .where(Account.id.in_(self._account_ids(launch.account_ids_snapshot_json)))
@@ -2060,6 +2600,12 @@ class DirectMessageService:
                 )
             except ConflictError:
                 reason = "sender_unavailable"
+            if reason is None and launch.operation_kind_snapshot in DIRECT_SERVICE_ACTIONS:
+                reason = service_sender_unavailable_reason(
+                    account, launch.operation_kind_snapshot, live=not self._settings.dry_run
+                )
+                if reason is not None:
+                    resume_at = None
             if reason is None and resume_at is not None:
                 reason = self._sender_wait_code(account, resume_at)
             succeeded = int(successes_by_account.get(account.id, 0))
@@ -2075,6 +2621,14 @@ class DirectMessageService:
                     cooldown_reason=account.cooldown_reason,
                     spambot_status=account.spambot_status,
                     spambot_checked_at=ensure_utc(account.spambot_checked_at),
+                    queued=sender_task_counts.get((account.id, DirectMessageTaskStatus.QUEUED), 0),
+                    running=sender_task_counts.get(
+                        (account.id, DirectMessageTaskStatus.RUNNING), 0
+                    ),
+                    failed=sender_task_counts.get((account.id, DirectMessageTaskStatus.FAILED), 0),
+                    skipped=sender_task_counts.get(
+                        (account.id, DirectMessageTaskStatus.SKIPPED), 0
+                    ),
                 )
             )
         failures = tuple(
@@ -2637,7 +3191,7 @@ class DirectMessageService:
             access_hash=peer.access_hash if peer is not None else None,
         )
 
-        async def send() -> DirectMessageTask:
+        async def before_send() -> None:
             stop_code = await self._pre_send_stop_code(
                 task_id,
                 lease_token,
@@ -2651,17 +3205,29 @@ class DirectMessageService:
                     "отправка отменена повторной проверкой состояния задачи",
                     code=stop_code,
                 )
+
+        async def send() -> DirectMessageTask:
+            send_fn = self._gateway.send_direct_content
             try:
-                delivery = await self._gateway.send_direct_content(
-                    account=account,
-                    recipient=recipient,
-                    text=delivery_text,
-                    html_text=delivery_html,
-                    media_path=launch.primary_media_path_snapshot,
-                    media_kind=launch.primary_media_kind_snapshot,
-                    media_name=launch.primary_media_name_snapshot,
-                    idempotency_key=operation_key,
-                )
+                supports_before_send = "before_send" in inspect.signature(send_fn).parameters
+            except (TypeError, ValueError):
+                supports_before_send = False
+            send_kwargs: dict[str, object] = {
+                "account": account,
+                "recipient": recipient,
+                "text": delivery_text,
+                "html_text": delivery_html,
+                "media_path": launch.primary_media_path_snapshot,
+                "media_kind": launch.primary_media_kind_snapshot,
+                "media_name": launch.primary_media_name_snapshot,
+                "idempotency_key": operation_key,
+            }
+            if supports_before_send:
+                send_kwargs["before_send"] = before_send
+            else:
+                await before_send()
+            try:
+                delivery = await send_fn(**send_kwargs)
             except GatewayError as exc:
                 if (
                     isinstance(exc.__cause__, GatewayError)
@@ -2783,6 +3349,20 @@ class DirectMessageService:
         async with self._session_factory() as session:
             account = await session.get(Account, account_id)
             healthy = await self._healthy_proxy_account_ids(session, (account_id,))
+            refused_in_launch = (
+                self._settings.account_restriction_cooldown_hours == 0
+                and await session.scalar(
+                    select(DirectMessageTask.id)
+                    .where(
+                        DirectMessageTask.launch_id == launch.id,
+                        DirectMessageTask.sender_account_id == account_id,
+                        DirectMessageTask.status == DirectMessageTaskStatus.FAILED,
+                        DirectMessageTask.error_code.in_(("account_restricted", "peer_flood")),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
         try:
             if account is None:
                 raise ConflictError("аккаунт удалён")
@@ -2796,6 +3376,27 @@ class DirectMessageService:
                 status=DirectMessageTaskStatus.FAILED,
                 error_code="service_sender_unavailable",
                 error="назначенный аккаунт не готов; замена запрещена",
+                sender_account_id=account_id,
+            )
+        reason = service_sender_unavailable_reason(
+            account, launch.operation_kind_snapshot, live=not self._settings.dry_run
+        )
+        if reason is not None:
+            return await self._finish_task(
+                task.id, lease_token, status=DirectMessageTaskStatus.FAILED,
+                error_code=reason,
+                error="назначенный аккаунт больше не подходит для действия; "
+                "проверьте ограничения и Premium, автозамена запрещена",
+                sender_account_id=account_id,
+            )
+        if refused_in_launch:
+            return await self._finish_task(
+                task.id,
+                lease_token,
+                status=DirectMessageTaskStatus.FAILED,
+                error_code="service_sender_restricted",
+                error="назначенный аккаунт уже получил ограничение Telegram в этом запуске; "
+                "дальнейшие попытки этим аккаунтом остановлены",
                 sender_account_id=account_id,
             )
         if account_id not in healthy:
@@ -2901,6 +3502,7 @@ class DirectMessageService:
                 error_code="service_already_set",
                 error="настройка уже установлена; новое сервисное сообщение не создано",
                 sender_account_id=account_id,
+                service_result=result,
             )
         return await self._record_success(
             task.id,
@@ -3185,7 +3787,7 @@ class DirectMessageService:
         """Remember terminal sender refusals for this launch without guessing an expiry."""
         refused: set[int] = set()
         spambot_blocked = await session.scalars(
-            select(Account.id).where(Account.spambot_status == "active_restriction")
+            select(Account.id).where(Account.spambot_status.in_(SPAMBOT_RESTRICTED_STATUSES))
         )
         refused.update(int(aid) for aid in spambot_blocked)
 
@@ -3276,6 +3878,11 @@ class DirectMessageService:
                 except ConflictError:
                     return unavailable_code
                 if launch.operation_kind_snapshot in DIRECT_SERVICE_ACTIONS:
+                    reason = service_sender_unavailable_reason(
+                        account, launch.operation_kind_snapshot, live=not self._settings.dry_run
+                    )
+                    if reason is not None:
+                        return reason
                     if (
                         task.sender_account_id != sender_account_id
                         or sender_account_id
@@ -3356,6 +3963,7 @@ class DirectMessageService:
                     if delivery.service_message_id is not None
                     else "service_change_confirmed"
                 )
+                self._store_service_evidence(session, task, delivery)
             task.error_code = None
             task.error = None
             if service_action and delivery.verification_error is not None:
@@ -3389,8 +3997,9 @@ class DirectMessageService:
             subscriber.reserved_direct_launch_id = None
             profile_changed = False
             if delivery.username is not None:
-                if subscriber.username != delivery.username:
-                    subscriber.username = delivery.username
+                normalized_username = delivery.username.strip().lstrip("@").casefold() or None
+                if normalized_username is not None and subscriber.username != normalized_username:
+                    subscriber.username = normalized_username
                     profile_changed = True
             if delivery.is_premium is not None:
                 profile_changed = profile_changed or subscriber.is_premium != delivery.is_premium
@@ -3431,6 +4040,28 @@ class DirectMessageService:
             await session.refresh(task)
         await self._refresh_launch(task.launch_id)
         return task
+
+    def _store_service_evidence(
+        self, session: AsyncSession, task: DirectMessageTask, result: DirectServiceActionResult
+    ) -> None:
+        task.previous_auto_delete_seconds = result.previous_auto_delete_seconds
+        task.confirmed_auto_delete_seconds = result.confirmed_auto_delete_seconds
+        task.setting_checked_at = result.setting_checked_at
+        session.add(AuditEvent(
+            actor=self._worker_id, event_type="direct_service_result",
+            entity_type="direct_launch", entity_id=str(task.launch_id),
+            details_json=json.dumps({
+                "task_id": task.id, "account_id": task.sender_account_id,
+                "changed": result.changed, "result_code": task.result_code,
+                "previous_auto_delete_seconds": result.previous_auto_delete_seconds,
+                "confirmed_auto_delete_seconds": result.confirmed_auto_delete_seconds,
+                "setting_checked_at": (
+                    result.setting_checked_at.isoformat() if result.setting_checked_at else None
+                ),
+                "service_message_id": result.service_message_id,
+                "simulated": self._settings.dry_run,
+            }),
+        ))
 
     async def _reschedule_task(
         self,
@@ -3489,6 +4120,7 @@ class DirectMessageService:
         conservative_cooldown: bool = False,
         attempt_count: int | None = None,
         quarantine_recipient: bool = False,
+        service_result: DirectServiceActionResult | None = None,
     ) -> DirectMessageTask:
         if status not in DIRECT_MESSAGE_TERMINAL_STATUSES:
             raise ValueError("terminal task status required")
@@ -3502,6 +4134,9 @@ class DirectMessageService:
                 task.attempt_count = max(task.attempt_count, attempt_count)
             if sender_account_id is not None:
                 task.sender_account_id = sender_account_id
+            if service_result is not None:
+                task.result_code = "service_already_set"
+                self._store_service_evidence(session, task, service_result)
             task.finished_at = now
             self._release_task_lease(task)
             subscriber_values: dict[str, object] = {
@@ -3638,31 +4273,11 @@ class DirectMessageService:
         # fresh batch a few times; a miss is harmless because the launch can still
         # finish with its clearly reported shortfall when no eligible person exists.
         for _ in range(3):
-            candidate_ids = list(
-                await session.scalars(
-                    select(Subscriber.id)
-                    .join(
-                        SubscriberListMember,
-                        SubscriberListMember.subscriber_id == Subscriber.id,
-                    )
-                    .where(*conditions)
-                    .order_by(
-                        case(
-                            (
-                                and_(
-                                    Subscriber.username.is_not(None),
-                                    Subscriber.username != "",
-                                ),
-                                0,
-                            ),
-                            else_=1,
-                        ),
-                        case((Subscriber.last_contacted_at.is_(None), 0), else_=1),
-                        Subscriber.last_contacted_at,
-                        Subscriber.id,
-                    )
-                    .limit(1)
-                )
+            candidate_ids = await self._select_candidate_batch(
+                session,
+                conditions=conditions,
+                limit=1,
+                service_action=False,
             )
             if not candidate_ids:
                 return False
@@ -3795,7 +4410,16 @@ class DirectMessageService:
                 failed_or_skipped = int(counts.get(DirectMessageTaskStatus.FAILED, 0)) + int(
                     counts.get(DirectMessageTaskStatus.SKIPPED, 0)
                 )
-                if succeeded >= launch.total_tasks and launch.total_tasks > 0:
+                unchanged = 0
+                if launch.operation_kind_snapshot in DIRECT_SERVICE_ACTIONS:
+                    unchanged = int(await session.scalar(
+                        select(func.count(DirectMessageTask.id)).where(
+                            DirectMessageTask.launch_id == launch.id,
+                            DirectMessageTask.status == DirectMessageTaskStatus.SKIPPED,
+                            DirectMessageTask.error_code == "service_already_set",
+                        )
+                    ) or 0)
+                if succeeded + unchanged >= launch.total_tasks and launch.total_tasks > 0:
                     launch.status = DirectLaunchStatus.SUCCEEDED
                 elif succeeded and failed_or_skipped:
                     launch.status = DirectLaunchStatus.PARTIAL
@@ -3888,14 +4512,18 @@ class DirectMessageService:
         ):
             return
         async with self._session_factory() as session:
-            account_ids = tuple(
-                int(value)
-                for value in await session.scalars(
-                    select(DirectCampaignAccount.account_id).where(
-                        DirectCampaignAccount.campaign_id == campaign_id
+            campaign = await session.get(DirectCampaign, campaign_id)
+            if campaign is not None and campaign.operation_kind in DIRECT_SERVICE_ACTIONS:
+                account_ids = self._account_ids(campaign.service_account_ids_json or "[]")
+            else:
+                account_ids = tuple(
+                    int(value)
+                    for value in await session.scalars(
+                        select(DirectCampaignAccount.account_id).where(
+                            DirectCampaignAccount.campaign_id == campaign_id
+                        )
                     )
                 )
-            )
         await self._refresh_live_proxy_routes_for_accounts(account_ids)
 
     async def _refresh_live_proxy_routes_for_accounts(self, account_ids: Sequence[int]) -> None:

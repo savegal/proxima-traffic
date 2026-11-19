@@ -936,7 +936,7 @@ async def update_campaign(
     payload: CampaignUpdate,
     session: SessionDep,
 ) -> CampaignRead:
-    campaign = await session.get(Campaign, campaign_id)
+    campaign = await AdminRepository.lock_campaign(session, campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="campaign not found")
     changes = payload.model_dump(exclude_unset=True)

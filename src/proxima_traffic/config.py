@@ -145,6 +145,7 @@ class Settings(BaseSettings):
     participant_reactions_scan_limit: int = 100
     participant_reactions_max_message_age_seconds: int = 3600
     participant_reactions_sender_cooldown_seconds: int = 3600
+    participant_reactions_backfill_count: int = 0
     direct_messages_enabled: bool = True
     direct_messages_poll_seconds: float = 2.0
     direct_messages_worker_concurrency: int = 2
@@ -496,6 +497,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "PROXIMA_PARTICIPANT_REACTIONS_SENDER_COOLDOWN_SECONDS must be "
                 "between 0 and 2592000"
+            )
+        if not 0 <= self.participant_reactions_backfill_count <= 200:
+            raise ValueError(
+                "PROXIMA_PARTICIPANT_REACTIONS_BACKFILL_COUNT must be between 0 and 200"
             )
         return self
 

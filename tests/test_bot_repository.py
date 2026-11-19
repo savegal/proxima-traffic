@@ -1242,6 +1242,15 @@ async def test_legacy_request_key_cannot_merge_with_a_modern_launch_key(
     assert modern_view.campaign_id == modern_campaign.id
     assert [item.id for item in modern_members] == [item.id for item in modern_runs]
     assert (await repository.dashboard()).active_launches == 2
+    first_page = await repository.list_launches(0, 1)
+    second_page = await repository.list_launches(1, 1)
+    assert first_page.total == second_page.total == 2
+    summaries = [*first_page.items, *second_page.items]
+    assert {item.campaign_id: item.total for item in summaries} == {
+        legacy_campaign.id: 1,
+        modern_campaign.id: len(modern_runs),
+    }
+    assert not (await repository.list_launches(2, 1)).items
 
     await app.state.run_queue.cancel(legacy_run.id)
     await repository.set_launch_archived(legacy_run.id, True)

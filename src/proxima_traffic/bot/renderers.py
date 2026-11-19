@@ -10,6 +10,7 @@ from proxima_traffic.accounts import (
     AccountInvalidSessionCleanupSummary,
 )
 from proxima_traffic.bot.repository import (
+    TARGET_FILTER_LABELS,
     AccountGroupView,
     DashboardStats,
     LaunchView,
@@ -17,6 +18,7 @@ from proxima_traffic.bot.repository import (
     TargetListView,
     TargetTimingView,
 )
+from proxima_traffic.bot.target_ui import target_status_text
 from proxima_traffic.bot.ui import (
     fit_panel_text,
     page_summary,
@@ -52,6 +54,8 @@ from proxima_traffic.models import (
     ProxyGroup,
     RunStatus,
     Target,
+    ensure_utc,
+    utc_now,
 )
 from proxima_traffic.preflight import CampaignPreflightSummary
 from proxima_traffic.profile_names import NameLocale, profile_name_capacity
@@ -276,6 +280,11 @@ def dashboard_text(
             "Приглашения",
             stats.subscriber_invite_queued_tasks,
             stats.subscriber_invite_running_tasks,
+        ),
+        (
+            "Истории",
+            stats.story_tagging_queued_tasks + stats.story_viewer_queued_tasks,
+            stats.story_tagging_running_tasks + stats.story_viewer_running_tasks,
         ),
         ("Автокомментарии", stats.channel_comment_queued_runs, stats.channel_comment_running_runs),
         (
@@ -847,8 +856,9 @@ def audiences_text(stats: DashboardStats) -> str:
         f"Отдельных чатов: <b>{stats.standalone_targets_total}</b>"
         f" · включено: <b>{stats.standalone_targets_approved}</b>\n"
         f"Исключено сервисом: <b>{stats.bad_targets}</b>\n\n"
-        "Чаты, загруженные из TXT или Telegram-папки, находятся только внутри своего "
-        "списка и не засоряют раздел отдельных чатов и выбор аудитории.\n\n"
+        "<b>Список</b> — именованная подборка групп и каналов. Его можно пополнять, "
+        "скачивать в TXT и выбирать целиком для заказа.\n"
+        "<b>Отдельные чаты</b> — чаты для выбора по одному или галочками.\n\n"
         "<i>Для рассылки можно выбрать готовый список целиком или отметить несколько "
         "отдельных чатов галочками.</i>"
     )
@@ -906,6 +916,7 @@ def accounts_text(
     *,
     filter_label: str | None = None,
     group_id: int | None = None,
+    group_name: str | None = None,
 ) -> str:
     live = sum(_account_source(account) != "none" for account in page.items)
     daily_limit = get_settings().account_daily_limit
@@ -913,7 +924,7 @@ def accounts_text(
     if group_id == 0:
         scope += " · без группы"
     elif group_id is not None:
-        scope += " · выбранная группа"
+        scope += f" · {group_name or 'выбранная группа'}"
     lines = [
         screen_title(
             "Аккаунты",
@@ -928,7 +939,7 @@ def accounts_text(
         source_value = _account_source(account)
         source_label = _ACCOUNT_SOURCE_LABELS[source_value]
         if source_value == "none":
-            session_note = "без сессии, для рабочей отправки не используется"
+            session_note = "без сессии"
         elif getattr(account, "authorized", False):
             session_note = f"сессия подтверждена · {source_label}"
         else:
@@ -939,30 +950,25 @@ def accounts_text(
         load_note = (
             f" · {used}/{daily_limit}, осталось {remaining}"
             if daily_limit > 0 and remaining is not None
-            else " · без суточного лимита"
+            else ""
         )
         handle = f" · @{escape(account.username)}" if account.username else ""
-        user_id = f" · <code>{account.telegram_user_id}</code>" if account.telegram_user_id else ""
         premium_value = getattr(account, "is_premium", None)
-        premium_note = (
-            " · ☆ Premium"
-            if premium_value is True
-            else " · обычный"
-            if premium_value is False
-            else " · Premium не проверен"
-        )
+        premium_note = " · ☆ Premium" if premium_value is True else ""
         lines.append(
-            f"{status} <b>{escape(account.label)}</b>{handle}{user_id}{premium_note}\n"
+            f"{status} <b>{escape(account.label[:80])}</b>{handle}{premium_note}\n"
             f"  {session_note}{load_note}"
         )
-        if getattr(account, "authorized", False):
-            missing = _profile_missing_parts(account)
-            profile_note = (
-                f"профиль: нужно {', '.join(missing)}" if missing else "профиль: оформлен"
-            )
-            lines.append(f"  {profile_note}")
+        cooldown = ensure_utc(account.cooldown_until)
+        if cooldown is not None and cooldown > utc_now():
+            lines.append(f"  ◷ Пауза Telegram до {_date_time(cooldown)}")
         lines.append("")
-    if not page.items:
+    if not page.items and (group_id is not None or filter_label not in {None, "Все"}):
+        lines.append(
+            "<b>Совпадений нет</b>\nВыберите другой фильтр или группу, "
+            "чтобы увидеть остальные аккаунты."
+        )
+    elif not page.items:
         lines.append(
             "<b>С чего начать</b>\nИмпортируйте один аккаунт как <b>TData</b>, "
             "<b>.session Telethon/Pyrogram</b>, <b>.json</b> или строку сессии — либо "
@@ -970,9 +976,8 @@ def accounts_text(
         )
     else:
         lines.append(
-            "\n<b>Что можно сделать</b>\n"
-            "Откройте аккаунт, чтобы проверить сессию, назначить прокси, сменить IP, "
-            "отредактировать профиль Telegram или распределить его по своим группам."
+            "Откройте аккаунт для настройки профиля и подключения.\n"
+            "Проверки и изменение нескольких профилей — в «Массовых действиях»."
         )
     return "\n".join(lines)
 
@@ -1134,6 +1139,7 @@ def account_details_text(
     proxy_view: ProxyView | None = None,
     shared_proxy_accounts: int = 0,
     daily_limit: int | None = None,
+    include_diagnostics: bool = False,
 ) -> str:
     status_names = {"active": "Активен", "paused": "Ⅱ На паузе", "disabled": "Отключён"}
     source = _ACCOUNT_SOURCE_LABELS[_account_source(account)]
@@ -1176,6 +1182,8 @@ def account_details_text(
         lines.append(f"Telegram ID: <code>{account.telegram_user_id}</code>")
     if account.username:
         lines.append(f"Username: <b>@{escape(account.username)}</b>")
+    else:
+        lines.append("Юзернейм: <i>не установлен</i>")
     if account.phone:
         lines.append(f"Телефон: <code>{escape(account.phone)}</code>")
     premium_value = getattr(account, "is_premium", None)
@@ -1218,6 +1226,7 @@ def account_details_text(
         lines.append(
             f"Общий IP: <b>{shared_proxy_accounts}</b> аккаунта(ов). Ротация переподключит их все."
         )
+    cooldown = ensure_utc(account.cooldown_until)
     if _account_source(account) == "none":
         next_step = (
             "Следующий шаг: импортируйте сессию этого Telegram-аккаунта ещё раз. "
@@ -1225,16 +1234,29 @@ def account_details_text(
         )
     elif not getattr(account, "authorized", False):
         next_step = "Следующий шаг: проверьте сессию. При ошибке соединения назначьте прокси."
+    elif getattr(account, "cooldown_reason", None) == "account_identity_mismatch":
+        next_step = (
+            "Сессия вернула другой Telegram-аккаунт. Проверьте загруженный файл "
+            "и повторно импортируйте правильную сессию."
+        )
+    elif cooldown is not None and cooldown > utc_now():
+        next_step = (
+            f"◷ Защитная пауза Telegram до <b>{_date_time(cooldown)}</b>. "
+            "Дождитесь её окончания перед новыми действиями."
+        )
     elif account.status.value == "paused" and getattr(account, "cooldown_reason", None) in {
         "spambot_temp_ban",
         "spambot_restriction_no_expiry",
         "spambot_restriction_unclear",
         "spambot_parse_unknown",
+        "spambot_permanent_ban",
     }:
         next_step = (
             "Следующий шаг: это защитная пауза @SpamBot. Нажмите «Проверить сессию и "
-            "SpamBot»; после подтверждения свободного статуса аккаунт включится сам."
+            "SpamBot»; после подтверждения свободного статуса защитная пауза снимется."
         )
+        if getattr(account, "operator_paused", False):
+            next_step += " Ручная пауза сохранится до нажатия «Включить»."
     elif account.status.value == "paused" and getattr(account, "spambot_status", None) == "error":
         next_step = (
             "! Следующий шаг: @SpamBot сейчас недоступен, поэтому защитная пауза сохранена. "
@@ -1281,6 +1303,14 @@ def account_details_text(
     if account.last_checked_at is not None:
         checked = _date_time(account.last_checked_at)
         lines.append(f"Последняя проверка: <code>{checked}</code>")
+    if include_diagnostics:
+        lines = [screen_title("Диагностика аккаунта", escape(account.label)), "", next_step, ""]
+        if account.last_checked_at is not None:
+            lines.append(f"Проверка сессии: <code>{_date_time(account.last_checked_at)}</code>")
+        if account.last_error:
+            lines.append(
+                f"\n× <b>Последняя диагностика</b>\n<code>{escape(account.last_error[:500])}</code>"
+            )
     if account.spambot_checked_at is not None:
         checked = _date_time(account.spambot_checked_at)
         status = {
@@ -1293,13 +1323,13 @@ def account_details_text(
             "error": "! проверка не завершена",
         }.get(account.spambot_status or "unknown", account.spambot_status or "unknown")
         lines.append(f"@SpamBot: <b>{escape(status)}</b> · <code>{checked}</code>")
-        if account.spambot_parser_signal:
+        if include_diagnostics and account.spambot_parser_signal:
             lines.append(f"Распознавание: <code>{escape(account.spambot_parser_signal)}</code>")
         try:
             spambot_snapshot = json.loads(account.spambot_response_json or "{}")
         except (TypeError, ValueError):
             spambot_snapshot = {}
-        if isinstance(spambot_snapshot, dict):
+        if include_diagnostics and isinstance(spambot_snapshot, dict):
             check_error_code = str(spambot_snapshot.get("check_error_code") or "")
             if check_error_code:
                 check_error_text = {
@@ -1359,8 +1389,13 @@ def account_details_text(
                 )[:500]
                 if visible_buttons:
                     lines.append(f"Кнопки ответа:\n<pre>{escape(visible_buttons)}</pre>")
-    if account.last_error:
-        lines.append(f"\n× <b>Последняя диагностика</b>\n<code>{escape(account.last_error)}</code>")
+    else:
+        lines.append("@SpamBot: <i>ещё не проверен</i>")
+    if account.last_error and not include_diagnostics:
+        diagnosis = account.last_error[:180]
+        if len(account.last_error) > len(diagnosis):
+            diagnosis += "…"
+        lines.append(f"\n! <b>Последняя диагностика</b>\n{escape(diagnosis)}")
     return "\n".join(lines)
 
 
@@ -1503,33 +1538,32 @@ def account_avatar_text(account: Account) -> str:
     )
 
 
-def targets_text(page: Page[Target]) -> str:
-    approved = sum(target.approved_by_operator for target in page.items)
+def targets_text(page: Page[Target], *, filter_name: str = "all") -> str:
+    approved = sum(
+        target.approved_by_operator and target.quality_status != "bad" for target in page.items
+    )
     lines = [
-        screen_title("Отдельные чаты", page_summary(page.total, page.page, page.page_size)),
+        screen_title("Отдельные чаты и каналы", TARGET_FILTER_LABELS[filter_name]),
+        page_summary(page.total, page.page, page.page_size),
         f"Включено на этой странице: <b>{approved}</b>",
         "",
     ]
     for target in page.items:
-        status = (
-            "исключён сервисом"
-            if target.quality_status == "bad"
-            else "ошибка"
-            if target.last_error_code
-            else "используется"
-            if target.approved_by_operator
-            else "выключен"
-        )
+        status = target_status_text(target)
         lines.append(
             f"<b>{escape(target.title)}</b> · {status}\n  <code>{escape(target.chat_ref)}</code>\n"
         )
     if not page.items:
-        lines.append("<b>С чего начать</b>\nДобавьте нужный чат вручную или импортируйте список.")
+        lines.append(
+            "Нет чатов по этому фильтру. Тип определяется при проверке доступа к Telegram."
+            if filter_name != "all" else
+            "<b>С чего начать</b>\nДобавьте нужный чат вручную или импортируйте список."
+        )
     else:
         lines.append(
             "\n<b>Быстрые действия</b>\n"
-            "Выключенные чаты не попадут в новые рассылки. Можно включить все доступные "
-            "чаты одной кнопкой или открыть отдельный чат для точной настройки."
+            "Включённые чаты доступны для выбора в заказе. Кнопки массового изменения "
+            "действуют на текущий фильтр, на всех его страницах."
         )
     return "\n".join(lines)
 
@@ -1562,13 +1596,7 @@ def target_details_text(
     target: Target,
     timings: list[TargetTimingView] | None = None,
 ) -> str:
-    status = (
-        "Автоматически исключён"
-        if target.quality_status == "bad"
-        else "Используется"
-        if target.approved_by_operator
-        else "Не используется"
-    )
+    status = target_status_text(target).capitalize()
     lines = [
         screen_title(escape(target.title), status),
         "",
@@ -2311,6 +2339,14 @@ def target_lists_text(page: Page[TargetListView]) -> str:
 
 
 def target_list_details_text(item: TargetListView) -> str:
+    if not item.item_count:
+        next_step = "Список пуст. Нажмите «Добавить чаты»: вставьте ссылки или загрузите TXT."
+    elif item.bad_count == item.item_count:
+        next_step = "Все чаты исключены. Откройте состав списка и проверьте причины."
+    elif not item.approved_count:
+        next_step = "Включите нужные чаты в составе списка или все доступные одной кнопкой."
+    else:
+        next_step = "Нажмите «Создать заказ» — этот список уже будет выбран."
     return (
         screen_title(escape(item.name), f"Список #{item.id}") + "\n\n"
         f"{section('Состав списка')}\n"
@@ -2319,8 +2355,11 @@ def target_list_details_text(item: TargetListView) -> str:
         f"Ⅱ Выключено: <b>{item.disabled_count}</b>\n"
         f"× Исключено: <b>{item.bad_count}</b>\n"
         f"! С ошибкой: <b>{item.problem_count}</b>\n\n"
-        "<i>В рассылку попадут только включённые чаты. Эта настройка действует только "
-        "внутри выбранного списка и не затрагивает другие списки.</i>"
+        f"{section('Следующий шаг')}\n{next_step}\n\n"
+        "В новый запуск попадут только включённые чаты. Доступ выбранных аккаунтов "
+        "к Telegram проверяется перед запуском.\n"
+        "<i>Включение и выключение здесь действует только на этот список. "
+        "Другие списки и отдельные чаты сохраняют свои настройки.</i>"
     )
 
 
@@ -2336,6 +2375,8 @@ def target_list_targets_text(
         "disabled": "выключены",
         "bad": "исключённые",
         "problem": "с ошибками",
+        "groups": "группы и супергруппы",
+        "channels": "каналы",
     }.get(filter_name, "все чаты")
     first_item = page.page * page.page_size + 1 if page.total else 0
     last_item = min(page.total, (page.page + 1) * page.page_size)
@@ -2346,15 +2387,7 @@ def target_list_targets_text(
         f"показано <b>{first_item}–{last_item}</b>\n",
     ]
     for target in page.items:
-        status = (
-            "плохой · исключён"
-            if target.quality_status == "bad"
-            else "ошибка"
-            if target.last_error_code
-            else "используется"
-            if target.approved_by_operator
-            else "выключен"
-        )
+        status = target_status_text(target)
         lines.append(
             f"<b>{escape(target.title)}</b> · {status}\n  <code>{escape(target.chat_ref)}</code>\n"
         )
@@ -2647,6 +2680,11 @@ def _smart_launch_details_text(
     covered_streams = {stream_key(run) for run in runs if run.primary_message_id is not None}
     active_runs = [run for run in runs if run.status in {RunStatus.QUEUED, RunStatus.RUNNING}]
     active_streams = {stream_key(run) for run in active_runs}
+    stopped_repeats = [
+        run for run in runs
+        if run.error_code == "repeat_stopped_no_sender"
+        and stream_key(run) not in active_streams
+    ]
     due_now = sum(
         run.status == RunStatus.QUEUED and _is_due(run.scheduled_for) for run in active_runs
     )
@@ -2658,6 +2696,8 @@ def _smart_launch_details_text(
         if not timing.send_blocked and timing.adaptive_interval_seconds is not None
     ]
     state = _launch_state_label(launch, blocked_count=len(blocked_timings))
+    if stopped_repeats and not active_runs:
+        state = "Продолжение остановлено"
     next_send = (
         f"<code>{_date_time(launch.next_scheduled_for)}</code> · "
         f"{_schedule_distance(launch.next_scheduled_for)}"
@@ -2702,6 +2742,13 @@ def _smart_launch_details_text(
         f"<code>{_progress_bar(len(covered_streams), stream_count)}</code>",
         *_launch_outcome_lines(launch, runs),
     ]
+    if stopped_repeats:
+        lines.extend([
+            "\n<b>! Продолжение потоков остановлено</b>",
+            f"Потоков без доступного отправителя: <b>{len(stopped_repeats)}</b>.",
+            "Новых публикаций для них не запланировано. Проверьте аккаунты и доступ к чатам, "
+            "затем запустите рассылку заново.",
+        ])
     if launch.attempt_failures:
         lines.append(f"Сбоев отдельных попыток: <b>{len(launch.attempt_failures)}</b>")
     lines.extend(_variant_delivery_lines(runs))
@@ -3486,6 +3533,7 @@ def proxy_details_text(item: ProxyView) -> str:
         lines.append(f"Последняя проверка: <code>{_date_time(proxy.last_checked_at)}</code>")
     if is_mtproto:
         lines.append("Ротация IP: <i>недоступна для MTProto</i>")
+        lines.append("Форматы: <b>classic · dd · ee / Fake TLS</b>")
     else:
         rotation = "есть" if item.has_rotation_url else "не задана"
         lines.append(f"Ротация IP: <b>{rotation}</b>")

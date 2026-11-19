@@ -11,19 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from proxima_traffic.bot.story_tagging_ui import (
     story_campaign_keyboard,
     story_campaign_text,
-    story_confirm_keyboard,
     story_home_keyboard,
-    story_list_keyboard,
-    story_select_list_keyboard,
     story_tagging_home_text,
-    story_tags_per_story_keyboard,
-    story_total_tags_keyboard,
 )
 from proxima_traffic.config import Settings
 from proxima_traffic.gateways import (
     DryRunGateway,
-    PermanentGatewayError,
-    StoryDelivery,
     TemporaryGatewayError,
 )
 from proxima_traffic.models import (
@@ -262,12 +255,14 @@ def test_story_tagging_ui_formatters():
         failed_tasks=1,
         total_tagged_users=60,
         simulated=False,
+        live_stories=12,
+        live_tags=60,
     )
 
     text = story_tagging_home_text(dashboard)
     assert "Теггинг в историях Telegram" in text
     assert "60" in text
-    assert "Реальная публикация" in text
+    assert "LIVE" in text
 
     kb = story_home_keyboard()
     assert kb.inline_keyboard[0][0].callback_data == "story:new"
@@ -339,7 +334,11 @@ async def test_story_worker_account_daily_limit_rotation(
 
     async with session_factory() as session:
         acc1 = await session.scalar(select(Account).where(Account.id == 1))
-        assert acc1.cooldown_until is not None  # Account 1 is in cooldown!
+        assert acc1.cooldown_until is None  # Posting quota must not block viewing/messages.
+        link = await session.scalar(select(StoryTaggingAccount).where(
+            StoryTaggingAccount.campaign_id == view.id, StoryTaggingAccount.account_id == 1
+        ))
+        assert link.next_action_at is not None
 
         task = await session.scalar(
             select(StoryTaggingTask).where(StoryTaggingTask.campaign_id == view.id)

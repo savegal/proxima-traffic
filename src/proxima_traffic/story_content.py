@@ -11,6 +11,21 @@ from proxima_traffic.content import ContentError
 STORY_REACTIONS = ("🔥", "❤️", "👍", "⚡", "🎉", "👏", "😍", "🥳", "💯", "⭐")
 
 
+def telegram_json(value):
+    """Decode help.AppConfig's TL JSON without depending on Telethon internals."""
+    from telethon import types
+
+    if isinstance(value, types.JsonObject):
+        return {item.key: telegram_json(item.value) for item in value.value}
+    if isinstance(value, types.JsonArray):
+        return [telegram_json(item) for item in value.value]
+    if isinstance(value, types.JsonNull):
+        return None
+    if isinstance(value, (types.JsonString, types.JsonNumber, types.JsonBool)):
+        return value.value
+    raise ValueError("Telegram вернул неподдерживаемый формат конфигурации историй")
+
+
 def story_link_url(caption: str) -> str | None:
     """Extract the first link target without surrounding prose/Markdown punctuation."""
     plain = re.search(r'https?://[^\s<>"\']+', caption, re.IGNORECASE)

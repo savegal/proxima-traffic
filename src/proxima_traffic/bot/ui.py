@@ -35,6 +35,16 @@ _EXACT_BUTTON_LABELS = {
     "⏭": "»",
     "‹": "‹",
     "›": "›",
+    "« Главное меню": "⌂ Главная",
+    "« Отмена": "× Отменить",
+    "❌ Отмена": "× Отменить",
+    "« Назад": "‹ Назад",
+    "Вперёд »": "Далее ›",
+    "⏸ Приостановить": "Ⅱ Приостановить",
+    "▶ Возобновить": "› Возобновить",
+    "🗑 Удалить": "× Удалить",
+    "🗑 Удалить кампанию": "× Удалить кампанию",
+    "📋 Список кампаний": "Кампании и результаты",
 }
 
 # Keep operator-provided names readable; this is our presentation limit.
@@ -110,7 +120,17 @@ def fit_panel_text(text: str, limit: int = 4096) -> str:
 # Keep the theme compatible with the older aiogram versions allowed by the app.
 _BUTTON_STYLES_SUPPORTED = "style" in InlineKeyboardButton.model_fields
 _PRIMARY_ACTIONS = frozenset(
-    {"order:new", "dm:new", "dm:service:new", "inv:new", "comments:add", "pr:add", "story:new"}
+    {
+        "order:new", "dm:new", "dm:service:new", "inv:new",
+        "comments:add", "pr:add", "story:new", "story_view:new",
+    }
+)
+_CONFIRMED_ACTIONS = frozenset(
+    {
+        "order:save", "order:launch:confirm", "campaign:confirm", "template:confirm",
+        "template:edit:save", "account:confirm:yes", "account:names:apply",
+        "account:avatars:bulk:apply", "story:confirm:launch", "story_view:launch",
+    }
 )
 _CONFIRMED_DESTRUCTIVE_ACTION = re.compile(
     r":(?:delete:confirm|deleteok|listdelok|purge:confirm|session:confirm|"
@@ -133,6 +153,8 @@ def _button_style(button: InlineKeyboardButton) -> str | None:
         return "danger"
     if callback in _PRIMARY_ACTIONS or callback.endswith(":import"):
         return "primary"
+    if callback in _CONFIRMED_ACTIONS:
+        return "success"
     return None
 
 

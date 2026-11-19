@@ -17,12 +17,14 @@ from proxima_traffic.models import (
     DirectLaunchStatus,
     DirectMessageTask,
     DirectMessageTaskStatus,
+    MentionBlacklistEntry,
     Subscriber,
     SubscriberInviteCampaign,
     SubscriberInviteLaunch,
     SubscriberInviteTask,
     SubscriberList,
     SubscriberSegment,
+    SubscriberStats,
     utc_now,
 )
 from proxima_traffic.recipient_reports import (
@@ -286,6 +288,49 @@ async def test_directory_search_includes_people_without_launches_and_preserves_c
     ).total == 0
 
 
+async def test_directory_displays_username_stop_list_and_offers_id_block(reports):
+    person = reports.people[0]
+    await reports.direct.add_blacklist_entries((), usernames=("@MEMBER_0",))
+    directory = await reports.direct.list_subscriber_directory(query="@member_0")
+    item = directory.items[0]
+    assert item.blacklisted_by_username
+    assert not item.blacklisted_by_id
+    assert "Стоп-лист по @username" in recipient_report_text(directory)
+    menu = recipient_report_menu(directory, back_page=0)
+    assert any(
+        button.callback_data == f"rr:x:{person.telegram_user_id}:0:0:0"
+        for row in menu.inline_keyboard for button in row
+    )
+
+
+async def test_directory_uses_live_subscriber_counter_and_falls_back_if_missing(reports):
+    statements = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    async with reports.database.session_factory() as session:
+        session.add(Subscriber(telegram_user_id=990002))
+        await session.commit()
+
+    engine = reports.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        directory = await reports.direct.list_subscriber_directory()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert directory.total == 17
+    assert any("FROM subscriber_stats" in statement for statement in statements)
+    assert not any("count(" in statement.lower() for statement in statements)
+
+    async with reports.database.session_factory() as session:
+        counter = await session.get(SubscriberStats, 1)
+        await session.delete(counter)
+        await session.commit()
+    assert (await reports.direct.list_subscriber_directory()).total == directory.total
+    assert (await reports.direct.list_subscriber_directory(query="990002")).total == 1
+
+
 async def test_reports_keep_results_if_the_historical_sender_was_deleted(reports):
     async with reports.database.session_factory() as session:
         await session.delete(await session.get(Account, reports.sender.id))
@@ -400,6 +445,64 @@ class State:
 
     async def get_state(self):
         return self.state
+
+
+async def test_directory_confirm_blocks_by_id_and_skips_pending_tasks(reports, monkeypatch):
+    person = reports.people[15]
+    query = str(person.telegram_user_id)
+    state = State()
+    token = await handlers._save_recipient_report_query(
+        state, {"kind": "b", "launch_id": None}, query
+    )
+    async with reports.database.session_factory() as session:
+        session.add(SubscriberInviteTask(
+            launch_id=reports.invite_launches[0].id,
+            subscriber_id=person.id,
+            sender_account_id=reports.sender.id,
+            status=DirectMessageTaskStatus.QUEUED,
+        ))
+        await session.commit()
+
+    edit = AsyncMock()
+    monkeypatch.setattr(handlers, "_edit_callback", edit)
+    monkeypatch.setattr(handlers, "_safe_callback_answer", AsyncMock())
+    directory = await reports.direct.list_subscriber_directory(query=query)
+    menu = recipient_report_menu(directory, back_page=1, token=token)
+    preview = next(
+        button.callback_data for row in menu.inline_keyboard for button in row
+        if button.callback_data.startswith("rr:x:")
+    )
+    callback = SimpleNamespace(data=preview)
+    await handlers.set_recipient_blacklist(callback, state, reports.direct, reports.invites)
+    assert "Добавить в общий стоп-лист?" in edit.call_args.args[1]
+    confirm, back = [row[0].callback_data for row in edit.call_args.args[2].inline_keyboard]
+    assert back == f"rr:v:b:0:a:0:1:{token}"
+    async with reports.database.session_factory() as session:
+        assert await session.get(MentionBlacklistEntry, person.telegram_user_id) is None
+        stored = await session.get(Subscriber, person.id)
+        stored.username = "renamed_member"
+        await session.commit()
+
+    callback.data = confirm
+    await handlers.set_recipient_blacklist(callback, state, reports.direct, reports.invites)
+    success_text, menu = edit.call_args.args[1:3]
+    assert "Ожидающих задач пропущено: <b>2</b>" in success_text
+    assert "Стоп-лист по Telegram ID" in success_text
+    assert "@renamed_member" in success_text
+    callbacks = [button.callback_data for row in menu.inline_keyboard for button in row]
+    assert callbacks[-1] == "inv:home"
+    assert back in callbacks
+    assert not any(data.startswith("rr:x:") for data in callbacks)
+    async with reports.database.session_factory() as session:
+        entry = await session.get(MentionBlacklistEntry, person.telegram_user_id)
+        assert entry.source == "control_bot_subscriber_directory"
+        for model in (DirectMessageTask, SubscriberInviteTask):
+            task = await session.scalar(select(model).where(model.subscriber_id == person.id))
+            assert task.status == DirectMessageTaskStatus.SKIPPED
+            assert task.error_code == "recipient_blacklisted"
+
+    await handlers.set_recipient_blacklist(callback, state, reports.direct, reports.invites)
+    assert "уже в стоп-листе" in edit.call_args.args[1]
 
 
 async def test_directory_pagination_has_direct_jump_and_controls_at_both_ends(reports):

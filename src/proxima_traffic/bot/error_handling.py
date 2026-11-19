@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from html import escape
 
@@ -14,7 +15,7 @@ from aiogram.types import (
     Message,
     Update,
 )
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from proxima_traffic.accounts import (
     AccountImportError,
@@ -22,12 +23,15 @@ from proxima_traffic.accounts import (
     AccountProfileError,
     ChatFolderError,
 )
+from proxima_traffic.bot.middleware import acknowledge_callback
 from proxima_traffic.content import ContentError
+from proxima_traffic.db import is_transient_sqlite_lock
 from proxima_traffic.proxies import ProxyInputError, ProxyRouteUnavailable
 from proxima_traffic.services import ConflictError, DomainError, NotFoundError, safe_error_message
 from proxima_traffic.subscriber_import import SubscriberImportError
 
 logger = logging.getLogger(__name__)
+ERROR_RESPONSE_TIMEOUT_SECONDS = 5.0
 
 
 def operator_error_message(exception: Exception) -> str:
@@ -54,11 +58,18 @@ def operator_error_message(exception: Exception) -> str:
         return "Telegram временно недоступен для панели. Действие не повторялось автоматически."
     if isinstance(exception, (TimeoutError, ConnectionError, OSError)):
         return "Временная ошибка сети. Действие не повторялось автоматически; попробуйте ещё раз."
-    if isinstance(exception, SQLAlchemyError):
+    if isinstance(exception, IntegrityError):
+        return (
+            "Операция конфликтует со связанными данными. "
+            "Обновите раздел и проверьте зависимые записи."
+        )
+    if isinstance(exception, OperationalError) and is_transient_sqlite_lock(exception):
         return (
             "База данных временно занята. Обновите экран и повторите действие через "
             "несколько секунд."
         )
+    if isinstance(exception, SQLAlchemyError):
+        return "База данных не смогла выполнить операцию. Подробности сохранены в журнале."
     if isinstance(exception, ConflictError):
         return safe_error_message(exception)[:500]
     if isinstance(
@@ -127,22 +138,24 @@ async def handle_control_panel_error(event: ErrorEvent) -> bool:
 
 async def _answer_callback(callback: CallbackQuery, message: str) -> None:
     try:
-        await callback.answer(message[:190], show_alert=True)
+        if await acknowledge_callback(callback, message, show_alert=True):
+            return
     except Exception:  # Callback may have expired while the failed action ran.
         logger.debug("Could not acknowledge failed callback", exc_info=True)
-        if isinstance(callback.message, Message):
-            await _answer_message(callback.message, message)
+    if isinstance(callback.message, Message):
+        await _answer_message(callback.message, message)
 
 
 async def _answer_message(message: Message, text: str) -> None:
     try:
-        await message.answer(
-            "! <b>Не удалось завершить действие</b>\n" + escape(text),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="⌂ Открыть панель", callback_data="menu:home")]
-                ]
-            ),
-        )
+        async with asyncio.timeout(ERROR_RESPONSE_TIMEOUT_SECONDS):
+            await message.answer(
+                "! <b>Не удалось завершить действие</b>\n" + escape(text),
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="⌂ Открыть панель", callback_data="menu:home")]
+                    ]
+                ),
+            )
     except Exception:
         logger.debug("Could not answer failed message", exc_info=True)
